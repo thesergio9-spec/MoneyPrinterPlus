@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Headless CLI and agent-first entrypoint for MoneyPrinterPlus."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import time
+from typing import Any
+
+import yaml
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+CONFIG_PATH = os.path.join(ROOT_DIR, "config", "config.yml")
+CONFIG_EXAMPLE_PATH = os.path.join(ROOT_DIR, "config", "config.example.yml")
+WORK_DIR = os.path.join(ROOT_DIR, "work")
+FINAL_DIR = os.path.join(ROOT_DIR, "final")
+FONTS_DIR = os.path.join(ROOT_DIR, "fonts")
+
+PLACEHOLDER_VALUES = {
+    "",
+    "API_KEY",
+    "YOUR_API_KEY",
+    "YOUR_SK_KEY",
+    "SERVICE_REGION",
+    "SPEECH_KEY",
+    "ACCESS_KEY_ID",
+    "ACCESS_KEY_SECRET",
+    "APP_KEY",
+}
+
+
+def _is_configured_value(value: Any) -> bool:
+    if value is None:
+        return False
+    text = str(value).strip()
+    return bool(text) and text not in PLACEHOLDER_VALUES
+
+
+def load_config() -> dict[str, Any]:
+    if not os.path.exists(CONFIG_PATH) and os.path.exists(CONFIG_EXAMPLE_PATH):
+        os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+        shutil.copyfile(CONFIG_EXAMPLE_PATH, CONFIG_PATH)
+    if not os.path.exists(CONFIG_PATH):
+        return {}
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return data
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        yaml.safe_dump(cfg, f, allow_unicode=True, sort_keys=False)
+
+
+def ensure_cli_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
+    cli_cfg = cfg.setdefault("cli", {})
+    cli_cfg.setdefault("llm_provider", "agent")
+    cli_cfg.setdefault("resource_provider", "local")
+    cli_cfg.setdefault("local_videos_dir", os.path.join(ROOT_DIR, "resource"))
+    cli_cfg.setdefault("tts_provider", "edge-tts")
+    cli_cfg.setdefault("voice", "es-MX-JorgeNeural")
+    cli_cfg.setdefault("rate", "+0%")
+    cli_cfg.setdefault("video_size", "1080x1920")
+    cli_cfg.setdefault("fps", 30)
+    cli_cfg.setdefault("subtitles", True)
+    return cli_cfg
+
+
+def run_doctor(as_json: bool) -> int:
+    cfg = load_config()
+    cli_cfg = ensure_cli_defaults(cfg)
+
+    checks = {
+        "python3": sys.version.split()[0],
+        "ffmpeg": bool(shutil.which("ffmpeg")),
+        "ffprobe": bool(shutil.which("ffprobe")),
+        "edge_tts": importlib.util.find_spec("edge_tts") is not None,
+        "yaml": True,
+        "config_exists": os.path.exists(CONFIG_PATH),
+    }
+
+    llm_provider = cli_cfg.get("llm_provider") or cfg.get("llm", {}).get("provider", "agent")
+    resource_provider = cli_cfg.get("resource_provider") or cfg.get("resource", {}).get("provider", "local")
+    tts_provider = cli_cfg.get("tts_provider", "edge-tts")
+
+    llm_section = cfg.get("llm", {}).get(llm_provider, {}) if llm_provider != "agent" else {}
+    llm_ready = (
+        llm_provider == "agent"
+        or llm_provider == "Ollama"
+        or _is_configured_value(llm_section.get("api_key"))
+    )
+
+    local_dir = cli_cfg.get("local_videos_dir", os.path.join(ROOT_DIR, "resource"))
+    pexels_ready = _is_configured_value(cfg.get("resource", {}).get("pexels", {}).get("api_key"))
+    pixabay_ready = _is_configured_value(cfg.get("resource", {}).get("pixabay", {}).get("api_key"))
+
+    if resource_provider == "pexels":
+        resource_ready = pexels_ready
+    elif resource_provider == "pixabay":
+        resource_ready = pixabay_ready
+    else:
+        resource_ready = os.path.isdir(local_dir)
+
+    missing_config: list[str] = []
+    if not llm_ready:
+        missing_config.append(f"llm.{llm_provider}.api_key")
+    if resource_provider == "pexels" and not pexels_ready:
+        missing_config.append("resource.pexels.api_key")
+    elif resource_provider == "pixabay" and not pixabay_ready:
+        missing_config.append("resource.pixabay.api_key")
+
+    onboarding_questions = [
+        {
+            "id": "llm_provider",
+            "question": "¿Cómo generarás los guiones? (agent = el agente escribe el guion directamente sin API key extra; o elige OpenAI / DeepSeek / Ollama)",
+            "flag": "--llm-provider",
+            "default": llm_provider,
+            "choices": ["agent", "OpenAI", "DeepSeek", "Ollama", "Moonshot"],
+        },
+        {
+            "id": "resource_provider",
+            "question": "¿De dónde saldrán los clips de fondo? (local = carpeta local con videos/imágenes; pexels / pixabay = descarga automática con API key)",
+            "flag": "--resource-provider",
+            "default": resource_provider,
+            "choices": ["local", "pexels", "pixabay"],
+        },
+        {
+            "id": "voice",
+            "question": "¿Qué voz gratuita de Edge TTS prefieres? (ej. es-MX-JorgeNeural, es-ES-AlvaroNeural, es-AR-ElenaNeural, en-US-AndrewNeural)",
+            "flag": "--voice",
+            "default": cli_cfg.get("voice", "es-MX-JorgeNeural"),
+        },
+        {
+            "id": "video_size",
+            "question": "¿Qué formato de video quieres por defecto? (1080x1920 vertical Shorts/Reels/TikTok, o 1920x1080 horizontal)",
+            "flag": "--video-size",
+            "default": cli_cfg.get("video_size", "1080x1920"),
+            "choices": ["1080x1920", "1920x1080", "1080x1080"],
+        },
+        {
+            "id": "subtitles",
+            "question": "¿Quieres subtítulos quemados automáticamente sobre el video?",
+            "flag": "--subtitles / --no-subtitles",
+            "default": bool(cli_cfg.get("subtitles", True)),
+        },
+    ]
+
+    ready_to_generate = bool(
+        checks["ffmpeg"]
+        and checks["ffprobe"]
+        and checks["edge_tts"]
+        and checks["config_exists"]
+        and llm_ready
+        and resource_ready
+    )
+
+    payload = {
+        "ok": bool(checks["ffmpeg"] and checks["ffprobe"] and checks["edge_tts"]),
+        "ready_to_generate": ready_to_generate,
+        "checks": checks,
+        "current_config": {
+            "llm_provider": llm_provider,
+            "llm_configured": llm_ready,
+            "resource_provider": resource_provider,
+            "resource_configured": resource_ready,
+            "local_videos_dir": local_dir,
+            "pexels_configured": pexels_ready,
+            "pixabay_configured": pixabay_ready,
+            "tts_provider": tts_provider,
+            "voice": cli_cfg.get("voice"),
+            "rate": cli_cfg.get("rate"),
+            "video_size": cli_cfg.get("video_size"),
+            "fps": cli_cfg.get("fps"),
+            "subtitles": cli_cfg.get("subtitles"),
+        },
+        "missing_config": missing_config,
+        "onboarding_questions": onboarding_questions,
+    }
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("=== MoneyPrinterPlus CLI Doctor ===")
+        for k, v in checks.items():
+            print(f"  {k}: {v}")
+        print(f"  ready_to_generate: {ready_to_generate}")
+        if missing_config:
+            print(f"  missing_config: {', '.join(missing_config)}")
+    return 0 if payload["ok"] else 1
+
+
+def _prompt(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    ans = input(f"{label}{suffix}: ").strip()
+    return ans if ans else default
+
+
+def run_configure(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cli_cfg = ensure_cli_defaults(cfg)
+
+    if args.interactive:
+        print("=== Configuración interactiva de MoneyPrinterPlus CLI ===")
+        llm_p = _prompt("Proveedor LLM (agent/OpenAI/DeepSeek/Ollama/Moonshot)", str(cli_cfg["llm_provider"]))
+        cli_cfg["llm_provider"] = llm_p
+        if llm_p != "agent":
+            cfg.setdefault("llm", {})["provider"] = llm_p
+            sec = cfg["llm"].setdefault(llm_p, {})
+            if llm_p != "Ollama":
+                sec["api_key"] = _prompt(f"API key para {llm_p}", str(sec.get("api_key", "")))
+            if llm_p in ("DeepSeek", "Ollama", "Azure"):
+                sec["base_url"] = _prompt(f"Base URL para {llm_p}", str(sec.get("base_url", "")))
+            sec["model_name"] = _prompt(f"Modelo para {llm_p}", str(sec.get("model_name", "")))
+
+        res_p = _prompt("Proveedor de clips (local/pexels/pixabay)", str(cli_cfg["resource_provider"]))
+        cli_cfg["resource_provider"] = res_p
+        cfg.setdefault("resource", {})["provider"] = res_p if res_p in ("pexels", "pixabay") else "pexels"
+        if res_p == "pexels":
+            psec = cfg["resource"].setdefault("pexels", {})
+            psec["api_key"] = _prompt("Pexels API key", str(psec.get("api_key", "")))
+        elif res_p == "pixabay":
+            psec = cfg["resource"].setdefault("pixabay", {})
+            psec["api_key"] = _prompt("Pixabay API key", str(psec.get("api_key", "")))
+        else:
+            cli_cfg["local_videos_dir"] = _prompt("Carpeta de clips locales", str(cli_cfg["local_videos_dir"]))
+
+        cli_cfg["voice"] = _prompt("Voz Edge TTS", str(cli_cfg["voice"]))
+        cli_cfg["rate"] = _prompt("Velocidad de voz (ej. +0%, +10%)", str(cli_cfg["rate"]))
+        cli_cfg["video_size"] = _prompt("Resolución (1080x1920 / 1920x1080)", str(cli_cfg["video_size"]))
+        sub_ans = _prompt("¿Subtítulos quemados? (si/no)", "si" if cli_cfg["subtitles"] else "no").lower()
+        cli_cfg["subtitles"] = sub_ans in ("s", "si", "sí", "y", "yes", "true", "1")
+    else:
+        if args.llm_provider:
+            cli_cfg["llm_provider"] = args.llm_provider
+            if args.llm_provider != "agent":
+                cfg.setdefault("llm", {})["provider"] = args.llm_provider
+        active_llm = args.llm_provider or cli_cfg.get("llm_provider", "agent")
+        if active_llm != "agent":
+            sec = cfg.setdefault("llm", {}).setdefault(active_llm, {})
+            if args.llm_api_key is not None:
+                sec["api_key"] = args.llm_api_key
+            if args.llm_base_url is not None:
+                sec["base_url"] = args.llm_base_url
+            if args.llm_model is not None:
+                sec["model_name"] = args.llm_model
+
+        if args.resource_provider:
+            cli_cfg["resource_provider"] = args.resource_provider
+            if args.resource_provider in ("pexels", "pixabay"):
+                cfg.setdefault("resource", {})["provider"] = args.resource_provider
+        if args.pexels_api_key is not None:
+            cfg.setdefault("resource", {}).setdefault("pexels", {})["api_key"] = args.pexels_api_key
+        if args.pixabay_api_key is not None:
+            cfg.setdefault("resource", {}).setdefault("pixabay", {})["api_key"] = args.pixabay_api_key
+        if args.local_videos_dir is not None:
+            cli_cfg["local_videos_dir"] = os.path.abspath(args.local_videos_dir)
+
+        if args.tts_provider:
+            cli_cfg["tts_provider"] = args.tts_provider
+        if args.voice:
+            cli_cfg["voice"] = args.voice
+        if args.rate:
+            cli_cfg["rate"] = args.rate
+        if args.video_size:
+            cli_cfg["video_size"] = args.video_size
+        if args.fps is not None:
+            cli_cfg["fps"] = args.fps
+        if args.subtitles is not None:
+            cli_cfg["subtitles"] = args.subtitles
+
+    save_config(cfg)
+
+    result = {"ok": True, "config_path": CONFIG_PATH, "cli": cli_cfg}
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Configuración guardada en {CONFIG_PATH}")
+    return 0
+
+
+def run_voices(args: argparse.Namespace) -> int:
+    from services.audio.edgetts_service import list_voices
+
+    voices = list_voices(args.lang)
+    if args.json:
+        print(json.dumps({"ok": True, "count": len(voices), "voices": voices}, ensure_ascii=False, indent=2))
+    else:
+        for v in voices:
+            print(f"{v['ShortName']:32s} {v['Locale']:10s} {v['Gender']}")
+    return 0
+
+
+def _generate_script_with_llm(topic: str, language: str, length_sec: int, llm_provider: str) -> tuple[str, str]:
+    from services.llm.llm_provider import get_llm_provider
+
+    llm_service = get_llm_provider(llm_provider)
+    content = llm_service.generate_content(topic, llm_service.topic_prompt_template, language, length_sec)
+    keywords = llm_service.generate_content(content, prompt_template=llm_service.keyword_prompt_template)
+    return str(content).strip(), str(keywords).strip()
+
+
+def _download_stock_clips(provider: str, keywords: str, audio_duration: float, size: str, fps: int) -> list[str]:
+    import streamlit as st
+
+    st.session_state["video_size"] = size
+    st.session_state["video_fps"] = fps
+    st.session_state["video_segment_min_length"] = 3
+    st.session_state["video_segment_max_length"] = 8
+    st.session_state["video_language"] = "en"
+
+    if provider == "pexels":
+        from services.resource.pexels_service import PexelsService
+
+        svc = PexelsService()
+    elif provider == "pixabay":
+        from services.resource.pixabay_service import PixabayService
+
+        svc = PixabayService()
+    else:
+        raise ValueError(f"Proveedor de recursos no soportado: {provider}")
+
+    videos, _ = svc.handle_video_resource(keywords, audio_duration, 20, False)
+    return [v for v in (videos or []) if isinstance(v, str) and os.path.exists(v)]
+
+
+def run_generate(args: argparse.Namespace) -> int:
+    from services.audio.edgetts_service import EdgeTTSAudioService
+    from services.video.cli_video_service import collect_local_media, compose_video, get_media_duration
+
+    cfg = load_config()
+    cli_cfg = ensure_cli_defaults(cfg)
+
+    script_text = ""
+    if args.script:
+        script_text = args.script.strip()
+    elif args.script_file:
+        with open(args.script_file, "r", encoding="utf-8") as f:
+            script_text = f.read().strip()
+
+    keywords = (args.keywords or "").strip()
+    if not script_text:
+        if not args.topic:
+            raise ValueError("Debes pasar --script, --script-file o --topic.")
+        llm_provider = args.llm_provider or cli_cfg.get("llm_provider", "agent")
+        if llm_provider == "agent":
+            raise ValueError(
+                "llm_provider='agent' requiere que el agente pase --script directamente (o configura --llm-provider OpenAI/DeepSeek/Ollama)."
+            )
+        script_text, auto_keywords = _generate_script_with_llm(args.topic, args.language, args.length, llm_provider)
+        if not keywords:
+            keywords = auto_keywords
+
+    voice = args.voice or cli_cfg.get("voice", "es-MX-JorgeNeural")
+    rate = args.rate or cli_cfg.get("rate", "+0%")
+    size = args.size or cli_cfg.get("video_size", "1080x1920")
+    fps = args.fps if args.fps is not None else int(cli_cfg.get("fps", 30))
+    use_subtitles = cli_cfg.get("subtitles", True) if args.subtitles is None else args.subtitles
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    os.makedirs(WORK_DIR, exist_ok=True)
+    os.makedirs(FINAL_DIR, exist_ok=True)
+
+    audio_path = os.path.join(WORK_DIR, f"cli_audio_{stamp}.mp3")
+    subtitle_path = os.path.join(WORK_DIR, f"cli_subs_{stamp}.srt") if use_subtitles else None
+    output_path = os.path.abspath(args.output or os.path.join(FINAL_DIR, f"video_{stamp}.mp4"))
+
+    tts = EdgeTTSAudioService(voice=voice, rate=rate)
+    tts.synthesize(script_text, audio_path, subtitle_path)
+    audio_duration = get_media_duration(audio_path)
+
+    clips: list[str] = []
+    if args.local_videos:
+        clips = collect_local_media(args.local_videos)
+    else:
+        res_provider = cli_cfg.get("resource_provider", "local")
+        if res_provider in ("pexels", "pixabay"):
+            query = keywords or (args.topic or "nature city technology")
+            clips = _download_stock_clips(res_provider, query, audio_duration, size, fps)
+        else:
+            clips = collect_local_media(cli_cfg.get("local_videos_dir", os.path.join(ROOT_DIR, "resource")))
+
+    if not clips:
+        raise RuntimeError(
+            "No hay clips disponibles. Pasa --local-videos <carpeta_o_archivo> o configura Pexels/Pixabay con cli.py configure."
+        )
+
+    final_video = compose_video(
+        video_paths=clips,
+        audio_path=audio_path,
+        output_path=output_path,
+        subtitle_path=subtitle_path,
+        size=size,
+        fps=fps,
+        bg_music=args.bg_music,
+        bg_volume=args.bg_volume,
+        fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
+    )
+    final_duration = get_media_duration(final_video)
+
+    result = {
+        "ok": True,
+        "video_path": final_video,
+        "audio_path": audio_path,
+        "subtitle_path": subtitle_path,
+        "duration_sec": round(final_duration, 2),
+        "voice": voice,
+        "size": size,
+        "fps": fps,
+        "clips_used": len(clips),
+    }
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Video generado: {final_video} ({result['duration_sec']}s)")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cli.py",
+        description="MoneyPrinterPlus CLI headless para uso directo por terminal y agentes.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Verifica entorno, dependencias y configuración pendiente.")
+    p_doc.add_argument("--json", action="store_true", help="Imprime salida estructurada en JSON.")
+
+    p_cfg = sub.add_parser("configure", help="Configura el proyecto interactivamente o por flags.")
+    p_cfg.add_argument("--interactive", action="store_true", help="Asistente interactivo en terminal.")
+    p_cfg.add_argument("--llm-provider", choices=["agent", "OpenAI", "DeepSeek", "Ollama", "Moonshot"])
+    p_cfg.add_argument("--llm-api-key")
+    p_cfg.add_argument("--llm-base-url")
+    p_cfg.add_argument("--llm-model")
+    p_cfg.add_argument("--resource-provider", choices=["local", "pexels", "pixabay"])
+    p_cfg.add_argument("--pexels-api-key")
+    p_cfg.add_argument("--pixabay-api-key")
+    p_cfg.add_argument("--local-videos-dir")
+    p_cfg.add_argument("--tts-provider", choices=["edge-tts"])
+    p_cfg.add_argument("--voice")
+    p_cfg.add_argument("--rate")
+    p_cfg.add_argument("--video-size")
+    p_cfg.add_argument("--fps", type=int)
+    p_cfg.add_argument("--subtitles", dest="subtitles", action="store_true", default=None)
+    p_cfg.add_argument("--no-subtitles", dest="subtitles", action="store_false")
+    p_cfg.add_argument("--json", action="store_true")
+
+    p_voices = sub.add_parser("voices", help="Lista voces gratuitas disponibles en Edge TTS.")
+    p_voices.add_argument("--lang", default=None, help="Prefijo de idioma, ej. es, es-MX, en.")
+    p_voices.add_argument("--json", action="store_true")
+
+    p_gen = sub.add_parser("generate", help="Genera un video MP4 completo desde terminal.")
+    p_gen.add_argument("--script", help="Texto/guion directo para narrar (ideal para agentes).")
+    p_gen.add_argument("--script-file", help="Archivo .txt con el guion.")
+    p_gen.add_argument("--topic", help="Tema para generar el guion vía LLM configurado.")
+    p_gen.add_argument("--keywords", help="Palabras clave en inglés para Pexels/Pixabay.")
+    p_gen.add_argument("--language", default="es", help="Idioma para generación con LLM (default: es).")
+    p_gen.add_argument("--length", type=int, default=45, help="Duración objetivo en segundos para LLM.")
+    p_gen.add_argument("--llm-provider", help="Override de proveedor LLM.")
+    p_gen.add_argument("--local-videos", help="Archivo o carpeta con clips/imágenes locales.")
+    p_gen.add_argument("--voice", help="Voz Edge TTS (ej. es-MX-JorgeNeural).")
+    p_gen.add_argument("--rate", help="Velocidad Edge TTS (ej. +0%, +10%).")
+    p_gen.add_argument("--size", help="Resolución WxH (ej. 1080x1920).")
+    p_gen.add_argument("--fps", type=int, help="FPS del video.")
+    p_gen.add_argument("--subtitles", dest="subtitles", action="store_true", default=None)
+    p_gen.add_argument("--no-subtitles", dest="subtitles", action="store_false")
+    p_gen.add_argument("--bg-music", help="Ruta a audio de música de fondo opcional.")
+    p_gen.add_argument("--bg-volume", type=float, default=0.15, help="Volumen relativo de música de fondo.")
+    p_gen.add_argument("--output", help="Ruta de salida del MP4 final.")
+    p_gen.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        if args.command == "doctor":
+            return run_doctor(args.json)
+        if args.command == "configure":
+            return run_configure(args)
+        if args.command == "voices":
+            return run_voices(args)
+        if args.command == "generate":
+            return run_generate(args)
+        parser.print_help()
+        return 1
+    except Exception as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
