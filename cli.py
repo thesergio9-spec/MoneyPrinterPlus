@@ -462,7 +462,12 @@ def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg:
                 clip_path = local_pool[idx % len(local_pool)]
                 source_tag = "local"
             elif pixabay_svc is not None:
-                clip_path, vid_id = pixabay_svc.fetch_one_clip(kw, exclude_ids=used_pixabay_ids)
+                clip_path, vid_id = pixabay_svc.fetch_one_clip(
+                    kw,
+                    exclude_ids=used_pixabay_ids,
+                    keywords_es=st_info.get("keywords_es", ""),
+                    fallback_keywords=st_info.get("fallback_keywords", ""),
+                )
                 if clip_path and vid_id:
                     used_pixabay_ids.add(vid_id)
                     source_tag = "pixabay"

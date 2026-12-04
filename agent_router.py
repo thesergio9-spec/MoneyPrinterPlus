@@ -112,8 +112,15 @@ def _extract_scenes_json(text: str) -> list[dict[str, str]] | None:
                 continue
             t = str(item.get("text") or "").strip()
             k = str(item.get("keywords") or "").strip()
+            kes = str(item.get("keywords_es") or "").strip()
+            fb = str(item.get("fallback_keywords") or "").strip()
             if t and k:
-                cleaned.append({"text": t, "keywords": k})
+                cleaned.append({
+                    "text": t,
+                    "keywords": k,
+                    "keywords_es": kes,
+                    "fallback_keywords": fb,
+                })
         if len(cleaned) >= 3:
             return cleaned
     return None
@@ -160,9 +167,10 @@ def cmd_produce(args: argparse.Namespace) -> int:
         "Responde UNICAMENTE con un objeto JSON válido (sin markdown ni explicaciones) "
         "con exactamente esta estructura:\n"
         '{"scenes": [{"text": "frase narrada en español natural de 8 a 14 palabras", '
-        '"keywords": "2 o 3 palabras clave visuales en ingles muy concretas para buscar video stock"}]}\n'
-        "Ejemplo de keywords visuales buenas: 'steaming coffee cup', 'coffee beans', 'person working laptop'. "
-        "Evita palabras abstractas en keywords."
+        '"keywords": "2 o 3 palabras clave visuales en ingles muy concretas (nunca uses palabras ambiguas solas como mate)", '
+        '"keywords_es": "2 o 3 palabras clave visuales en español para buscar video", '
+        '"fallback_keywords": "sinonimo visual seguro en ingles de 2 o 3 palabras (ej. herbal tea cup, green tea pouring)"}]}\n'
+        "Para temas culturales (ej. yerba mate) usa 'yerba mate' o 'mate tea' en keywords y 'yerba mate termo' en keywords_es."
     )
 
     models = discover_free_opencode_models()

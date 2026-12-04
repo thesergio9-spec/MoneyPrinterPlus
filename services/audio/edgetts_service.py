@@ -126,6 +126,8 @@ class EdgeTTSAudioService:
         for idx, scene in enumerate(scenes):
             text = str(scene.get("text") or "").strip()
             keywords = str(scene.get("keywords") or "").strip()
+            keywords_es = str(scene.get("keywords_es") or "").strip()
+            fallback_keywords = str(scene.get("fallback_keywords") or "").strip()
             if not text:
                 continue
             part_audio = os.path.abspath(os.path.join(work_dir, f"{prefix}_scene_{idx:02d}.mp3"))
@@ -138,6 +140,8 @@ class EdgeTTSAudioService:
                     "index": len(scene_timings),
                     "text": text,
                     "keywords": keywords,
+                    "keywords_es": keywords_es,
+                    "fallback_keywords": fallback_keywords,
                     "duration": dur,
                     "audio_path": part_audio,
                 }
