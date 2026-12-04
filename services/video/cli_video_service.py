@@ -10,6 +10,10 @@ from typing import Iterable
 
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi")
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
+SUBTITLE_STYLE = (
+    "FontSize=16,Bold=1,PrimaryColour=&H00FFFFFF,"
+    "OutlineColour=&H00000000,BorderStyle=1,Outline=2.5,Alignment=2,MarginV=55"
+)
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -45,25 +49,24 @@ def collect_local_media(source: str) -> list[str]:
     if not os.path.isdir(source):
         return []
     supported = VIDEO_EXTENSIONS + IMAGE_EXTENSIONS
-    files = [
+    return [
         os.path.abspath(os.path.join(source, name))
         for name in sorted(os.listdir(source))
         if name.lower().endswith(supported)
     ]
-    return files
 
 
 def _escape_filter_path(path: str) -> str:
     return path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
-def _normalize_clip(
+def _normalize_clip_exact(
     src_path: str,
     dst_path: str,
     width: int,
     height: int,
     fps: int,
-    max_duration: float = 5.0,
+    target_duration: float,
 ) -> float:
     vf = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
@@ -71,14 +74,13 @@ def _normalize_clip(
     )
     is_image = src_path.lower().endswith(IMAGE_EXTENSIONS)
     if is_image:
-        clip_dur = max_duration
         cmd = [
             "ffmpeg",
             "-y",
             "-loop",
             "1",
             "-t",
-            f"{clip_dur:.3f}",
+            f"{target_duration:.3f}",
             "-i",
             src_path,
             "-an",
@@ -94,14 +96,13 @@ def _normalize_clip(
         ]
     else:
         raw_dur = get_media_duration(src_path)
-        clip_dur = min(raw_dur, max_duration) if raw_dur > 0 else max_duration
+        input_args = ["-stream_loop", "-1", "-i", src_path] if (0 < raw_dur < target_duration) else ["-i", src_path]
         cmd = [
             "ffmpeg",
             "-y",
+            *input_args,
             "-t",
-            f"{clip_dur:.3f}",
-            "-i",
-            src_path,
+            f"{target_duration:.3f}",
             "-an",
             "-vf",
             vf,
@@ -115,7 +116,117 @@ def _normalize_clip(
         ]
     _run_cmd(cmd)
     actual = get_media_duration(dst_path)
-    return actual if actual > 0 else clip_dur
+    return actual if actual > 0 else target_duration
+
+
+def _finalize_mux(
+    concat_video_path: str,
+    audio_path: str,
+    output_path: str,
+    target_dur: float,
+    subtitle_path: str | None,
+    bg_music: str | None,
+    bg_volume: float,
+    fonts_dir: str | None,
+    tmpdir: str,
+) -> str:
+    mixed_audio_path = os.path.join(tmpdir, "mixed_audio.m4a")
+    if bg_music and os.path.exists(bg_music):
+        _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                audio_path,
+                "-stream_loop",
+                "-1",
+                "-i",
+                bg_music,
+                "-filter_complex",
+                (
+                    f"[0:a]volume=1.0[voice];"
+                    f"[1:a]volume={bg_volume:.3f}[bgm];"
+                    f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                ),
+                "-map",
+                "[aout]",
+                "-t",
+                f"{target_dur:.3f}",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                mixed_audio_path,
+            ]
+        )
+        audio_input = mixed_audio_path
+    else:
+        audio_input = audio_path
+
+    has_subs = bool(subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0)
+    if has_subs:
+        local_srt = os.path.join(tmpdir, "subs.srt")
+        shutil.copyfile(subtitle_path, local_srt)
+        sub_filter = f"subtitles='{_escape_filter_path(local_srt)}'"
+        if fonts_dir and os.path.isdir(fonts_dir):
+            sub_filter += f":fontsdir='{_escape_filter_path(fonts_dir)}'"
+        sub_filter += f":force_style='{SUBTITLE_STYLE}'"
+        _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                concat_video_path,
+                "-i",
+                audio_input,
+                "-vf",
+                sub_filter,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                f"{target_dur:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+                output_path,
+            ]
+        )
+    else:
+        _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                concat_video_path,
+                "-i",
+                audio_input,
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-t",
+                f"{target_dur:.3f}",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-shortest",
+                output_path,
+            ]
+        )
+    return os.path.abspath(output_path)
 
 
 def compose_video(
@@ -149,7 +260,7 @@ def compose_video(
         normalized_clips: list[tuple[str, float]] = []
         for idx, src in enumerate(sources):
             norm_path = os.path.join(tmpdir, f"norm_{idx:03d}.mp4")
-            dur = _normalize_clip(src, norm_path, width, height, fps)
+            dur = _normalize_clip_exact(src, norm_path, width, height, fps, 5.0)
             normalized_clips.append((norm_path, dur))
 
         concat_entries: list[str] = []
@@ -184,104 +295,84 @@ def compose_video(
             ]
         )
 
-        mixed_audio_path = os.path.join(tmpdir, "mixed_audio.m4a")
-        if bg_music and os.path.exists(bg_music):
-            _run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    audio_path,
-                    "-stream_loop",
-                    "-1",
-                    "-i",
-                    bg_music,
-                    "-filter_complex",
-                    (
-                        f"[0:a]volume=1.0[voice];"
-                        f"[1:a]volume={bg_volume:.3f}[bgm];"
-                        f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-                    ),
-                    "-map",
-                    "[aout]",
-                    "-t",
-                    f"{target_dur:.3f}",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    mixed_audio_path,
-                ]
-            )
-            audio_input = mixed_audio_path
-        else:
-            audio_input = audio_path
+        return _finalize_mux(
+            concat_video_path,
+            audio_path,
+            output_path,
+            target_dur,
+            subtitle_path,
+            bg_music,
+            bg_volume,
+            fonts_dir,
+            tmpdir,
+        )
 
-        has_subs = bool(subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0)
-        if has_subs:
-            local_srt = os.path.join(tmpdir, "subs.srt")
-            shutil.copyfile(subtitle_path, local_srt)
-            sub_filter = f"subtitles='{_escape_filter_path(local_srt)}'"
-            if fonts_dir and os.path.isdir(fonts_dir):
-                sub_filter += f":fontsdir='{_escape_filter_path(fonts_dir)}'"
-            sub_filter += (
-                ":force_style='FontSize=14,PrimaryColour=&H00FFFFFF,"
-                "OutlineColour=&H00000000,BorderStyle=1,Outline=2,Alignment=2,MarginV=40'"
-            )
-            _run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    concat_video_path,
-                    "-i",
-                    audio_input,
-                    "-vf",
-                    sub_filter,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-t",
-                    f"{target_dur:.3f}",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-shortest",
-                    output_path,
-                ]
-            )
-        else:
-            _run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-i",
-                    concat_video_path,
-                    "-i",
-                    audio_input,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-t",
-                    f"{target_dur:.3f}",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-shortest",
-                    output_path,
-                ]
-            )
 
-    return os.path.abspath(output_path)
+def compose_scenes_video(
+    scene_clips: list[tuple[str, float]],
+    audio_path: str,
+    output_path: str,
+    subtitle_path: str | None = None,
+    size: str = "1080x1920",
+    fps: int = 30,
+    bg_music: str | None = None,
+    bg_volume: float = 0.15,
+    fonts_dir: str | None = None,
+) -> str:
+    """Compose final MP4 matching each scene clip to its exact narration duration."""
+    if not scene_clips:
+        raise ValueError("La lista de escenas/clips está vacía.")
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio no encontrado: {audio_path}")
+
+    width_s, height_s = size.lower().split("x", 1)
+    width, height = int(width_s), int(height_s)
+    audio_dur = get_media_duration(audio_path)
+    target_dur = audio_dur + 0.2
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="mpp_scenes_") as tmpdir:
+        concat_entries: list[str] = []
+        for idx, (clip_path, scene_dur) in enumerate(scene_clips):
+            if not os.path.exists(clip_path):
+                raise FileNotFoundError(f"Clip de escena no encontrado: {clip_path}")
+            norm_path = os.path.join(tmpdir, f"scene_{idx:03d}.mp4")
+            dur = max(0.5, float(scene_dur))
+            if idx == len(scene_clips) - 1:
+                dur += 0.2
+            _normalize_clip_exact(clip_path, norm_path, width, height, fps, dur)
+            concat_entries.append(f"file '{norm_path}'")
+
+        concat_list_path = os.path.join(tmpdir, "concat.txt")
+        with open(concat_list_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(concat_entries) + "\n")
+
+        concat_video_path = os.path.join(tmpdir, "video_track.mp4")
+        _run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                concat_list_path,
+                "-c",
+                "copy",
+                concat_video_path,
+            ]
+        )
+
+        return _finalize_mux(
+            concat_video_path,
+            audio_path,
+            output_path,
+            target_dur,
+            subtitle_path,
+            bg_music,
+            bg_volume,
+            fonts_dir,
+            tmpdir,
+        )

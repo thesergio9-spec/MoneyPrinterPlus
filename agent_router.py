@@ -9,7 +9,7 @@ import os
 import re
 import shutil
 import subprocess
-import sys
+import tempfile
 from typing import Any
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -31,7 +31,7 @@ PREFERRED_OPENCODE_FREE = [
 
 def discover_free_opencode_models() -> list[str]:
     """Return ordered list of available free OpenCode models."""
-    res = subprocess.run([OPENCODE_BIN, "models"], capture_output=True, text=True, check=False, timeout=15)
+    res = subprocess.run([OPENCODE_BIN, "models"], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=15)
     raw = [line.strip() for line in res.stdout.splitlines() if line.strip()]
     free_models = [m for m in raw if m.endswith("-free") or m.endswith("big-pickle")]
     ordered: list[str] = []
@@ -60,7 +60,7 @@ def _update_opencode_default_model(model: str) -> None:
         f.write("\n")
 
 
-def _run_opencode_prompt(model: str, prompt: str, timeout_sec: int = 35) -> tuple[bool, str]:
+def _run_opencode_prompt(model: str, prompt: str, timeout_sec: int = 40) -> tuple[bool, str]:
     cmd = [OPENCODE_BIN, "run", "-m", model, "--dir", ROOT_DIR, prompt]
     try:
         res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout_sec)
@@ -88,7 +88,7 @@ def _run_hermes_prompt(prompt: str, timeout_sec: int = 60) -> tuple[bool, str]:
     return True, output
 
 
-def _extract_script_json(text: str) -> dict[str, str] | None:
+def _extract_scenes_json(text: str) -> list[dict[str, str]] | None:
     candidates = [text.strip()]
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
     candidates.extend(fenced)
@@ -101,9 +101,21 @@ def _extract_script_json(text: str) -> dict[str, str] | None:
             obj = json.loads(cand)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and isinstance(obj.get("script"), str) and obj["script"].strip():
-            kw = str(obj.get("keywords") or "nature technology").strip()
-            return {"script": obj["script"].strip(), "keywords": kw}
+        if not isinstance(obj, dict):
+            continue
+        scenes_raw = obj.get("scenes")
+        if not isinstance(scenes_raw, list):
+            continue
+        cleaned: list[dict[str, str]] = []
+        for item in scenes_raw:
+            if not isinstance(item, dict):
+                continue
+            t = str(item.get("text") or "").strip()
+            k = str(item.get("keywords") or "").strip()
+            if t and k:
+                cleaned.append({"text": t, "keywords": k})
+        if len(cleaned) >= 3:
+            return cleaned
     return None
 
 
@@ -143,61 +155,71 @@ def cmd_pick_model(args: argparse.Namespace) -> int:
 
 def cmd_produce(args: argparse.Namespace) -> int:
     prompt = (
-        f"Tema del video corto: {args.topic}\n"
-        "Responde UNICAMENTE con un objeto JSON válido (sin texto adicional ni explicaciones) "
-        'con exactamente estas dos claves:\n'
-        '{"script": "guion narrado en español natural de 35 a 55 palabras, directo y atractivo", '
-        '"keywords": "3 palabras clave en ingles separadas por espacio para buscar clips de video"}'
+        f"Tema del video corto vertical: {args.topic}\n"
+        "Divide el video en 5 a 7 escenas cortas y coherentes.\n"
+        "Responde UNICAMENTE con un objeto JSON válido (sin markdown ni explicaciones) "
+        "con exactamente esta estructura:\n"
+        '{"scenes": [{"text": "frase narrada en español natural de 8 a 14 palabras", '
+        '"keywords": "2 o 3 palabras clave visuales en ingles muy concretas para buscar video stock"}]}\n'
+        "Ejemplo de keywords visuales buenas: 'steaming coffee cup', 'coffee beans', 'person working laptop'. "
+        "Evita palabras abstractas en keywords."
     )
 
     models = discover_free_opencode_models()
     tried: list[dict[str, Any]] = []
-    parsed: dict[str, str] | None = None
+    scenes: list[dict[str, str]] | None = None
     agent_used: str | None = None
     model_used: str | None = None
 
     for model in models:
-        ok, out = _run_opencode_prompt(model, prompt, timeout_sec=35)
-        data = _extract_script_json(out) if ok else None
-        tried.append({"agent": "opencode", "model": model, "ok": bool(data), "detail": out[:120]})
-        if data:
-            parsed = data
+        ok, out = _run_opencode_prompt(model, prompt, timeout_sec=40)
+        parsed = _extract_scenes_json(out) if ok else None
+        tried.append({"agent": "opencode", "model": model, "ok": bool(parsed), "detail": out[:120]})
+        if parsed:
+            scenes = parsed
             agent_used = "opencode"
             model_used = model
             break
 
-    if not parsed:
+    if not scenes:
         ok, out = _run_hermes_prompt(prompt, timeout_sec=60)
-        data = _extract_script_json(out) if ok else None
-        tried.append({"agent": "hermes", "model": "hermes-default-with-fallback", "ok": bool(data), "detail": out[:120]})
-        if data:
-            parsed = data
+        parsed = _extract_scenes_json(out) if ok else None
+        tried.append({"agent": "hermes", "model": "hermes-default-with-fallback", "ok": bool(parsed), "detail": out[:120]})
+        if parsed:
+            scenes = parsed
             agent_used = "hermes"
             model_used = "hermes-default-with-fallback"
 
-    if not parsed:
-        payload = {"ok": False, "error": "Ni OpenCode ni Hermes pudieron generar el guion JSON.", "tried": tried}
+    if not scenes:
+        payload = {"ok": False, "error": "Ni OpenCode ni Hermes pudieron generar escenas JSON válidas.", "tried": tried}
         print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else payload["error"])
         return 1
 
-    gen_cmd = [
-        CLI_PYTHON,
-        os.path.join(ROOT_DIR, "cli.py"),
-        "generate",
-        "--script",
-        parsed["script"],
-        "--keywords",
-        parsed["keywords"],
-        "--json",
-    ]
-    if args.voice:
-        gen_cmd.extend(["--voice", args.voice])
-    if args.resource_provider:
-        gen_cmd.extend(["--resource-provider", args.resource_provider])
-    if args.output:
-        gen_cmd.extend(["--output", args.output])
+    tmp_file = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="mpp_scenes_", delete=False, encoding="utf-8")
+    try:
+        json.dump({"scenes": scenes}, tmp_file, ensure_ascii=False, indent=2)
+        tmp_file.close()
 
-    gen_res = subprocess.run(gen_cmd, capture_output=True, text=True, check=False, cwd=ROOT_DIR)
+        gen_cmd = [
+            CLI_PYTHON,
+            os.path.join(ROOT_DIR, "cli.py"),
+            "generate",
+            "--scenes-file",
+            tmp_file.name,
+            "--json",
+        ]
+        if args.voice:
+            gen_cmd.extend(["--voice", args.voice])
+        if args.resource_provider:
+            gen_cmd.extend(["--resource-provider", args.resource_provider])
+        if args.output:
+            gen_cmd.extend(["--output", args.output])
+
+        gen_res = subprocess.run(gen_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, cwd=ROOT_DIR)
+    finally:
+        if os.path.exists(tmp_file.name):
+            os.remove(tmp_file.name)
+
     gen_json = None
     try:
         gen_json = json.loads(gen_res.stdout)
@@ -208,6 +230,7 @@ def cmd_produce(args: argparse.Namespace) -> int:
                 gen_json = json.loads(m.group(0))
             except json.JSONDecodeError:
                 gen_json = None
+
     if gen_json is None:
         payload = {
             "ok": False,
@@ -221,8 +244,7 @@ def cmd_produce(args: argparse.Namespace) -> int:
 
     gen_json["agent_used"] = agent_used
     gen_json["model_used"] = model_used
-    gen_json["script"] = parsed["script"]
-    gen_json["keywords"] = parsed["keywords"]
+    gen_json["scenes"] = scenes
     gen_json["models_tried"] = len(tried)
 
     if args.json:
@@ -242,7 +264,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pick.add_argument("--update-opencode", action="store_true", help="Actualiza opencode.jsonc con el modelo sano.")
     p_pick.add_argument("--json", action="store_true")
 
-    p_prod = sub.add_parser("produce", help="Genera guion con failover automático y renderiza el video.")
+    p_prod = sub.add_parser("produce", help="Genera escenas con failover automático y renderiza el video.")
     p_prod.add_argument("--topic", required=True, help="Tema del video.")
     p_prod.add_argument("--voice")
     p_prod.add_argument("--resource-provider", choices=["local", "pexels", "pixabay", "wikimedia"])

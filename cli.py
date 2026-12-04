@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -373,12 +374,171 @@ def _download_wikimedia_clips(keywords: str, local_dir: str | None = None) -> li
     return svc.search_and_download(keywords)
 
 
+
+def _sync_nextcloud(final_video: str, cli_cfg: dict[str, Any]) -> tuple[str | None, bool]:
+    nc_dir = (cli_cfg.get("nextcloud_dir") or "").strip()
+    nc_user = (cli_cfg.get("nextcloud_user") or "admin").strip()
+    if not nc_dir:
+        return None, False
+    try:
+        import subprocess
+
+        os.makedirs(nc_dir, exist_ok=True)
+        dst_nc = os.path.join(nc_dir, os.path.basename(final_video))
+        shutil.copy2(final_video, dst_nc)
+        subprocess.run(["chown", "www-data:www-data", dst_nc], check=False)
+        folder_name = os.path.basename(os.path.normpath(nc_dir))
+        scan_path = f"/{nc_user}/files/{folder_name}"
+        res = subprocess.run(
+            [
+                "su",
+                "-s",
+                "/bin/bash",
+                "www-data",
+                "-c",
+                f"php /var/www/nextcloud/occ files:scan --path=\"{scan_path}\"",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return dst_nc, res.returncode == 0
+    except Exception:
+        return None, False
+
+
+def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg: dict[str, Any]) -> int:
+    from services.audio.edgetts_service import EdgeTTSAudioService
+    from services.resource.pixabay_direct import PixabayDirectService
+    from services.resource.wikimedia_service import WikimediaService
+    from services.video.cli_video_service import (
+        collect_local_media,
+        compose_scenes_video,
+        get_media_duration,
+    )
+
+    with open(args.scenes_file, "r", encoding="utf-8") as f:
+        raw_data = json.load(f)
+    scenes = raw_data.get("scenes", raw_data) if isinstance(raw_data, dict) else raw_data
+    if not isinstance(scenes, list) or not scenes:
+        raise ValueError("El archivo de escenas debe contener una lista no vacía.")
+
+    voice = args.voice or cli_cfg.get("voice", "es-MX-JorgeNeural")
+    rate = args.rate or cli_cfg.get("rate", "+0%")
+    size = args.size or cli_cfg.get("video_size", "1080x1920")
+    fps = args.fps if args.fps is not None else int(cli_cfg.get("fps", 30))
+    use_subtitles = cli_cfg.get("subtitles", True) if args.subtitles is None else args.subtitles
+
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    os.makedirs(WORK_DIR, exist_ok=True)
+    os.makedirs(FINAL_DIR, exist_ok=True)
+    output_path = os.path.abspath(args.output or os.path.join(FINAL_DIR, f"video_{stamp}.mp4"))
+
+    tts = EdgeTTSAudioService(voice=voice, rate=rate)
+    audio_path, subtitle_path, scene_timings = tts.synthesize_scenes(scenes, WORK_DIR, f"cli_{stamp}")
+    if not use_subtitles:
+        subtitle_path = None
+
+    res_provider = args.resource_provider or cli_cfg.get("resource_provider", "pixabay")
+    pixabay_key = cfg.get("resource", {}).get("pexels" if res_provider == "pexels" else "pixabay", {}).get("api_key", "")
+    local_dir = args.local_videos or cli_cfg.get("local_videos_dir", os.path.join(ROOT_DIR, "resource"))
+
+    scene_clips: list[tuple[str, float]] = []
+    scene_sources: list[str] = []
+    used_pixabay_ids: set[int] = set()
+
+    with tempfile.TemporaryDirectory(prefix="mpp_scene_clips_") as tmp_clips_dir:
+        pixabay_svc = PixabayDirectService(pixabay_key, tmp_clips_dir) if (res_provider == "pixabay" and _is_configured_value(pixabay_key)) else None
+        wiki_svc = WikimediaService(output_dir=tmp_clips_dir)
+        local_pool = collect_local_media(local_dir) if res_provider == "local" else []
+
+        for idx, st_info in enumerate(scene_timings):
+            kw = st_info.get("keywords") or "abstract background"
+            dur = float(st_info["duration"])
+            clip_path: str | None = None
+            source_tag = "none"
+
+            if args.local_videos and local_pool:
+                clip_path = local_pool[idx % len(local_pool)]
+                source_tag = "local"
+            elif pixabay_svc is not None:
+                clip_path, vid_id = pixabay_svc.fetch_one_clip(kw, exclude_ids=used_pixabay_ids)
+                if clip_path and vid_id:
+                    used_pixabay_ids.add(vid_id)
+                    source_tag = "pixabay"
+
+            if not clip_path and res_provider == "local" and local_pool:
+                clip_path = local_pool[idx % len(local_pool)]
+                source_tag = "local"
+
+            if not clip_path:
+                wiki_clips = wiki_svc.search_and_download(kw, max_items=1)
+                if wiki_clips:
+                    clip_path = wiki_clips[0]
+                    source_tag = "wikimedia" if res_provider == "wikimedia" else "wikimedia (fallback)"
+
+            if not clip_path:
+                raise RuntimeError(f"No se pudo obtener clip para la escena {idx + 1} ({kw}).")
+
+            scene_clips.append((clip_path, dur))
+            scene_sources.append(source_tag)
+
+        final_video = compose_scenes_video(
+            scene_clips=scene_clips,
+            audio_path=audio_path,
+            output_path=output_path,
+            subtitle_path=subtitle_path,
+            size=size,
+            fps=fps,
+            bg_music=args.bg_music,
+            bg_volume=args.bg_volume,
+            fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
+        )
+
+    final_duration = get_media_duration(final_video)
+    nextcloud_path, nextcloud_synced = _sync_nextcloud(final_video, cli_cfg)
+    telemetry = read_device_telemetry()
+
+    result = {
+        "ok": True,
+        "video_path": final_video,
+        "audio_path": audio_path,
+        "subtitle_path": subtitle_path,
+        "duration_sec": round(final_duration, 2),
+        "voice": voice,
+        "size": size,
+        "fps": fps,
+        "scenes_count": len(scene_clips),
+        "scenes_sources": scene_sources,
+        "clips_used": len(scene_clips),
+        "resource_used": ", ".join(sorted(set(scene_sources))),
+        "nextcloud_path": nextcloud_path,
+        "nextcloud_synced": nextcloud_synced,
+        "telemetry": telemetry,
+    }
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"Video generado: {final_video} ({result[duration_sec]}s, {len(scene_clips)} escenas)")
+        print(format_telemetry_line(telemetry))
+    return 0
+
+
 def run_generate(args: argparse.Namespace) -> int:
     from services.audio.edgetts_service import EdgeTTSAudioService
-    from services.video.cli_video_service import collect_local_media, compose_video, get_media_duration
+    import tempfile
+    from services.video.cli_video_service import (
+        collect_local_media,
+        compose_scenes_video,
+        compose_video,
+        get_media_duration,
+    )
 
     cfg = load_config()
     cli_cfg = ensure_cli_defaults(cfg)
+
+    if getattr(args, "scenes_file", None):
+        return _run_generate_scenes(args, cfg, cli_cfg)
 
     script_text = ""
     if args.script:
@@ -563,6 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen = sub.add_parser("generate", help="Genera un video MP4 completo desde terminal.")
     p_gen.add_argument("--script", help="Texto/guion directo para narrar (ideal para agentes).")
     p_gen.add_argument("--script-file", help="Archivo .txt con el guion.")
+    p_gen.add_argument("--scenes-file", help="Archivo JSON con lista de escenas [{text, keywords}].")
     p_gen.add_argument("--topic", help="Tema para generar el guion vía LLM configurado.")
     p_gen.add_argument("--keywords", help="Palabras clave en inglés para Pexels/Pixabay/Wikimedia.")
     p_gen.add_argument("--language", default="es", help="Idioma para generación con LLM (default: es).")
