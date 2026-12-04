@@ -74,6 +74,8 @@ def ensure_cli_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
     cli_cfg.setdefault("video_size", "1080x1920")
     cli_cfg.setdefault("fps", 30)
     cli_cfg.setdefault("subtitles", True)
+    cli_cfg.setdefault("nextcloud_dir", "")
+    cli_cfg.setdefault("nextcloud_user", "admin")
     return cli_cfg
 
 
@@ -282,6 +284,10 @@ def run_configure(args: argparse.Namespace) -> int:
             cli_cfg["fps"] = args.fps
         if args.subtitles is not None:
             cli_cfg["subtitles"] = args.subtitles
+        if args.nextcloud_dir is not None:
+            cli_cfg["nextcloud_dir"] = os.path.abspath(args.nextcloud_dir) if args.nextcloud_dir else ""
+        if args.nextcloud_user is not None:
+            cli_cfg["nextcloud_user"] = args.nextcloud_user
 
     save_config(cfg)
 
@@ -353,7 +359,10 @@ def _download_stock_clips(provider: str, keywords: str, audio_duration: float, s
     else:
         raise ValueError(f"Proveedor de recursos no soportado: {provider}")
 
-    videos, _ = svc.handle_video_resource(keywords, audio_duration, 20, False)
+    import contextlib
+
+    with contextlib.redirect_stdout(sys.stderr):
+        videos, _ = svc.handle_video_resource(keywords, audio_duration, 20, False)
     return [v for v in (videos or []) if isinstance(v, str) and os.path.exists(v)]
 
 
@@ -455,6 +464,38 @@ def run_generate(args: argparse.Namespace) -> int:
         fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
     )
     final_duration = get_media_duration(final_video)
+    nextcloud_path = None
+    nextcloud_synced = False
+    nc_dir = (cli_cfg.get("nextcloud_dir") or "").strip()
+    nc_user = (cli_cfg.get("nextcloud_user") or "admin").strip()
+    if nc_dir:
+        try:
+            import subprocess
+
+            os.makedirs(nc_dir, exist_ok=True)
+            dst_nc = os.path.join(nc_dir, os.path.basename(final_video))
+            shutil.copy2(final_video, dst_nc)
+            subprocess.run(["chown", "www-data:www-data", dst_nc], check=False)
+            folder_name = os.path.basename(os.path.normpath(nc_dir))
+            scan_path = f"/{nc_user}/files/{folder_name}"
+            res = subprocess.run(
+                [
+                    "su",
+                    "-s",
+                    "/bin/bash",
+                    "www-data",
+                    "-c",
+                    f"php /var/www/nextcloud/occ files:scan --path=\"{scan_path}\"",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            nextcloud_path = dst_nc
+            nextcloud_synced = res.returncode == 0
+        except Exception:
+            nextcloud_synced = False
+
     telemetry = read_device_telemetry()
 
     result = {
@@ -468,6 +509,8 @@ def run_generate(args: argparse.Namespace) -> int:
         "fps": fps,
         "clips_used": len(clips),
         "resource_used": resource_used,
+        "nextcloud_path": nextcloud_path,
+        "nextcloud_synced": nextcloud_synced,
         "telemetry": telemetry,
     }
 
@@ -506,6 +549,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--fps", type=int)
     p_cfg.add_argument("--subtitles", dest="subtitles", action="store_true", default=None)
     p_cfg.add_argument("--no-subtitles", dest="subtitles", action="store_false")
+    p_cfg.add_argument("--nextcloud-dir", help="Carpeta local de Nextcloud para sincronizar videos terminados.")
+    p_cfg.add_argument("--nextcloud-user", help="Usuario Nextcloud dueño de la carpeta (default: admin).")
     p_cfg.add_argument("--json", action="store_true")
 
     p_voices = sub.add_parser("voices", help="Lista voces gratuitas disponibles en Edge TTS.")

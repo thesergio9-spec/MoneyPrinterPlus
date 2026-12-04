@@ -36,3 +36,10 @@ Cuando el usuario quiera instalar, configurar o generar videos cortos/verticales
 ## Respaldo y telemetría
 - Si Pixabay/Pexels/local no encuentran clips, `generate` usa automáticamente **Wikimedia Commons** sin API key.
 - Cada ejecución de `generate --json` incluye el bloque `telemetry` con las temperaturas del dispositivo; también está disponible `./venv/bin/python cli.py telemetry --json`.
+
+## División de roles (Hermes Agent + OpenCode)
+- **Hermes Agent (Productor / Orquestador):** recibe el tema (terminal, WhatsApp o cron), investiga si hace falta, define el enfoque y entrega al usuario el resultado final en Nextcloud (`Videos_AI`) + telemetría.
+- **OpenCode (Guionista + Ejecutor técnico):** redacta el guion en español MX para subtítulos cortos, ejecuta `cli.py generate` o `./venv/bin/python agent_router.py produce --topic "..." --json` y reintenta/corrige si hay algún fallo.
+
+## Failover automático de modelos gratuitos
+Usa `./venv/bin/python agent_router.py pick-model --update-opencode --json` para seleccionar automáticamente el primer modelo gratuito sano de OpenCode, o `./venv/bin/python agent_router.py produce --topic "..." --json` para generar el guion con failover entre modelos gratuitos de OpenCode y respaldo en Hermes.
