@@ -32,3 +32,7 @@ Cuando el usuario quiera instalar, configurar o generar videos cortos/verticales
      ./venv/bin/python cli.py generate --script "<GUION>" --json
      ```
    - Devuelve al usuario la ruta final del `.mp4` (`video_path`) y la duración (`duration_sec`).
+
+## Respaldo y telemetría
+- Si Pixabay/Pexels/local no encuentran clips, `generate` usa automáticamente **Wikimedia Commons** sin API key.
+- Cada ejecución de `generate --json` incluye el bloque `telemetry` con las temperaturas del dispositivo; también está disponible `./venv/bin/python cli.py telemetry --json`.

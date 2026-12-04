@@ -50,3 +50,7 @@ Cuando un agente o modelo abra este repositorio por primera vez:
      ```bash
      ./venv/bin/python cli.py generate --topic "3 datos curiosos del espacio" --json
      ```
+
+## Respaldo gratuito y telemetría térmica
+- **Wikimedia Commons (`wikimedia`):** funciona sin API key y actúa automáticamente como respaldo si `pixabay`, `pexels` o `local` no devuelven clips. También puedes forzarlo con `--resource-provider wikimedia`.
+- **Telemetría:** al finalizar cada `cli.py generate`, la salida incluye `telemetry` (temperaturas por sensor, batería y carga) y puedes consultarla en cualquier momento con `./venv/bin/python cli.py telemetry --json`.

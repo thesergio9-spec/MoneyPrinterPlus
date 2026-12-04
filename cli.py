@@ -18,6 +18,8 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+from tools.telemetry import format_telemetry_line, read_device_telemetry
+
 CONFIG_PATH = os.path.join(ROOT_DIR, "config", "config.yml")
 CONFIG_EXAMPLE_PATH = os.path.join(ROOT_DIR, "config", "config.example.yml")
 WORK_DIR = os.path.join(ROOT_DIR, "work")
@@ -107,6 +109,8 @@ def run_doctor(as_json: bool) -> int:
         resource_ready = pexels_ready
     elif resource_provider == "pixabay":
         resource_ready = pixabay_ready
+    elif resource_provider == "wikimedia":
+        resource_ready = True
     else:
         resource_ready = os.path.isdir(local_dir)
 
@@ -128,14 +132,14 @@ def run_doctor(as_json: bool) -> int:
         },
         {
             "id": "resource_provider",
-            "question": "¿De dónde saldrán los clips de fondo? (local = carpeta local con videos/imágenes; pexels / pixabay = descarga automática con API key)",
+            "question": "¿De dónde saldrán los clips de fondo? (local = carpeta local; pixabay / pexels = con API key; wikimedia = gratis sin API key, también actúa como respaldo automático)",
             "flag": "--resource-provider",
             "default": resource_provider,
-            "choices": ["local", "pexels", "pixabay"],
+            "choices": ["local", "pixabay", "pexels", "wikimedia"],
         },
         {
             "id": "voice",
-            "question": "¿Qué voz gratuita de Edge TTS prefieres? (ej. es-MX-JorgeNeural, es-ES-AlvaroNeural, es-AR-ElenaNeural, en-US-AndrewNeural)",
+            "question": "¿Qué voz gratuita de Edge TTS prefieres? (ej. es-MX-JorgeNeural, es-MX-DaliaNeural, es-ES-AlvaroNeural, es-AR-ElenaNeural)",
             "flag": "--voice",
             "default": cli_cfg.get("voice", "es-MX-JorgeNeural"),
         },
@@ -175,6 +179,7 @@ def run_doctor(as_json: bool) -> int:
             "local_videos_dir": local_dir,
             "pexels_configured": pexels_ready,
             "pixabay_configured": pixabay_ready,
+            "wikimedia_fallback": True,
             "tts_provider": tts_provider,
             "voice": cli_cfg.get("voice"),
             "rate": cli_cfg.get("rate"),
@@ -221,16 +226,17 @@ def run_configure(args: argparse.Namespace) -> int:
                 sec["base_url"] = _prompt(f"Base URL para {llm_p}", str(sec.get("base_url", "")))
             sec["model_name"] = _prompt(f"Modelo para {llm_p}", str(sec.get("model_name", "")))
 
-        res_p = _prompt("Proveedor de clips (local/pexels/pixabay)", str(cli_cfg["resource_provider"]))
+        res_p = _prompt("Proveedor de clips (local/pixabay/pexels/wikimedia)", str(cli_cfg["resource_provider"]))
         cli_cfg["resource_provider"] = res_p
-        cfg.setdefault("resource", {})["provider"] = res_p if res_p in ("pexels", "pixabay") else "pexels"
+        if res_p in ("pexels", "pixabay"):
+            cfg.setdefault("resource", {})["provider"] = res_p
         if res_p == "pexels":
             psec = cfg["resource"].setdefault("pexels", {})
             psec["api_key"] = _prompt("Pexels API key", str(psec.get("api_key", "")))
         elif res_p == "pixabay":
             psec = cfg["resource"].setdefault("pixabay", {})
             psec["api_key"] = _prompt("Pixabay API key", str(psec.get("api_key", "")))
-        else:
+        elif res_p == "local":
             cli_cfg["local_videos_dir"] = _prompt("Carpeta de clips locales", str(cli_cfg["local_videos_dir"]))
 
         cli_cfg["voice"] = _prompt("Voz Edge TTS", str(cli_cfg["voice"]))
@@ -299,6 +305,17 @@ def run_voices(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_telemetry(as_json: bool) -> int:
+    telemetry = read_device_telemetry()
+    if as_json:
+        print(json.dumps({"ok": True, "telemetry": telemetry}, ensure_ascii=False, indent=2))
+    else:
+        print(format_telemetry_line(telemetry))
+        for k, v in telemetry.get("sensors_c", {}).items():
+            print(f"  {k}: {v} °C")
+    return 0
+
+
 def _generate_script_with_llm(topic: str, language: str, length_sec: int, llm_provider: str) -> tuple[str, str]:
     from services.llm.llm_provider import get_llm_provider
 
@@ -311,11 +328,19 @@ def _generate_script_with_llm(topic: str, language: str, length_sec: int, llm_pr
 def _download_stock_clips(provider: str, keywords: str, audio_duration: float, size: str, fps: int) -> list[str]:
     import streamlit as st
 
-    st.session_state["video_size"] = size
-    st.session_state["video_fps"] = fps
-    st.session_state["video_segment_min_length"] = 3
-    st.session_state["video_segment_max_length"] = 8
-    st.session_state["video_language"] = "en"
+    w_s, h_s = size.lower().split("x", 1)
+    w_i, h_i = int(w_s), int(h_s)
+    layout = "portrait" if h_i > w_i else ("landscape" if w_i > h_i else "square")
+    st.session_state = {
+        "video_layout": layout,
+        "video_size": size,
+        "video_fps": fps,
+        "video_segment_min_length": 3,
+        "video_segment_max_length": 8,
+        "video_language": "en",
+        "enable_video_transition_effect": False,
+        "video_transition_effect_duration": 1,
+    }
 
     if provider == "pexels":
         from services.resource.pexels_service import PexelsService
@@ -330,6 +355,13 @@ def _download_stock_clips(provider: str, keywords: str, audio_duration: float, s
 
     videos, _ = svc.handle_video_resource(keywords, audio_duration, 20, False)
     return [v for v in (videos or []) if isinstance(v, str) and os.path.exists(v)]
+
+
+def _download_wikimedia_clips(keywords: str, local_dir: str | None = None) -> list[str]:
+    from services.resource.wikimedia_service import WikimediaService
+
+    svc = WikimediaService(output_dir=local_dir)
+    return svc.search_and_download(keywords)
 
 
 def run_generate(args: argparse.Namespace) -> int:
@@ -378,19 +410,37 @@ def run_generate(args: argparse.Namespace) -> int:
     audio_duration = get_media_duration(audio_path)
 
     clips: list[str] = []
+    resource_used = "local"
+    local_dir = cli_cfg.get("local_videos_dir", os.path.join(ROOT_DIR, "resource"))
+    query = keywords or (args.topic or "nature city technology")
+
     if args.local_videos:
         clips = collect_local_media(args.local_videos)
+        resource_used = "local"
     else:
-        res_provider = cli_cfg.get("resource_provider", "local")
+        res_provider = args.resource_provider or cli_cfg.get("resource_provider", "local")
         if res_provider in ("pexels", "pixabay"):
-            query = keywords or (args.topic or "nature city technology")
-            clips = _download_stock_clips(res_provider, query, audio_duration, size, fps)
+            try:
+                clips = _download_stock_clips(res_provider, query, audio_duration, size, fps)
+                resource_used = res_provider
+            except Exception:
+                clips = []
+            if not clips:
+                clips = _download_wikimedia_clips(query, local_dir=local_dir)
+                resource_used = "wikimedia (fallback)"
+        elif res_provider == "wikimedia":
+            clips = _download_wikimedia_clips(query, local_dir=local_dir)
+            resource_used = "wikimedia"
         else:
-            clips = collect_local_media(cli_cfg.get("local_videos_dir", os.path.join(ROOT_DIR, "resource")))
+            clips = collect_local_media(local_dir)
+            resource_used = "local"
+            if not clips:
+                clips = _download_wikimedia_clips(query, local_dir=local_dir)
+                resource_used = "wikimedia (fallback)"
 
     if not clips:
         raise RuntimeError(
-            "No hay clips disponibles. Pasa --local-videos <carpeta_o_archivo> o configura Pexels/Pixabay con cli.py configure."
+            "No hay clips disponibles ni en el proveedor configurado ni en el respaldo de Wikimedia Commons."
         )
 
     final_video = compose_video(
@@ -405,6 +455,7 @@ def run_generate(args: argparse.Namespace) -> int:
         fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
     )
     final_duration = get_media_duration(final_video)
+    telemetry = read_device_telemetry()
 
     result = {
         "ok": True,
@@ -416,12 +467,15 @@ def run_generate(args: argparse.Namespace) -> int:
         "size": size,
         "fps": fps,
         "clips_used": len(clips),
+        "resource_used": resource_used,
+        "telemetry": telemetry,
     }
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
-        print(f"Video generado: {final_video} ({result['duration_sec']}s)")
+        print(f"Video generado: {final_video} ({result['duration_sec']}s, fuente: {resource_used})")
+        print(format_telemetry_line(telemetry))
     return 0
 
 
@@ -441,7 +495,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--llm-api-key")
     p_cfg.add_argument("--llm-base-url")
     p_cfg.add_argument("--llm-model")
-    p_cfg.add_argument("--resource-provider", choices=["local", "pexels", "pixabay"])
+    p_cfg.add_argument("--resource-provider", choices=["local", "pexels", "pixabay", "wikimedia"])
     p_cfg.add_argument("--pexels-api-key")
     p_cfg.add_argument("--pixabay-api-key")
     p_cfg.add_argument("--local-videos-dir")
@@ -458,14 +512,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_voices.add_argument("--lang", default=None, help="Prefijo de idioma, ej. es, es-MX, en.")
     p_voices.add_argument("--json", action="store_true")
 
+    p_tel = sub.add_parser("telemetry", help="Muestra telemetría térmica y carga del dispositivo.")
+    p_tel.add_argument("--json", action="store_true")
+
     p_gen = sub.add_parser("generate", help="Genera un video MP4 completo desde terminal.")
     p_gen.add_argument("--script", help="Texto/guion directo para narrar (ideal para agentes).")
     p_gen.add_argument("--script-file", help="Archivo .txt con el guion.")
     p_gen.add_argument("--topic", help="Tema para generar el guion vía LLM configurado.")
-    p_gen.add_argument("--keywords", help="Palabras clave en inglés para Pexels/Pixabay.")
+    p_gen.add_argument("--keywords", help="Palabras clave en inglés para Pexels/Pixabay/Wikimedia.")
     p_gen.add_argument("--language", default="es", help="Idioma para generación con LLM (default: es).")
     p_gen.add_argument("--length", type=int, default=45, help="Duración objetivo en segundos para LLM.")
     p_gen.add_argument("--llm-provider", help="Override de proveedor LLM.")
+    p_gen.add_argument("--resource-provider", choices=["local", "pexels", "pixabay", "wikimedia"], help="Override puntual del proveedor de clips.")
     p_gen.add_argument("--local-videos", help="Archivo o carpeta con clips/imágenes locales.")
     p_gen.add_argument("--voice", help="Voz Edge TTS (ej. es-MX-JorgeNeural).")
     p_gen.add_argument("--rate", help="Velocidad Edge TTS (ej. +0%, +10%).")
@@ -491,6 +549,8 @@ def main() -> int:
             return run_configure(args)
         if args.command == "voices":
             return run_voices(args)
+        if args.command == "telemetry":
+            return run_telemetry(args.json)
         if args.command == "generate":
             return run_generate(args)
         parser.print_help()
