@@ -11,8 +11,8 @@ from typing import Iterable
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".avi")
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp")
 SUBTITLE_STYLE = (
-    "FontSize=16,Bold=1,PrimaryColour=&H00FFFFFF,"
-    "OutlineColour=&H00000000,BorderStyle=1,Outline=2.5,Alignment=2,MarginV=55"
+    "FontSize=10,Bold=1,PrimaryColour=&H00FFFFFF,"
+    "OutlineColour=&H00000000,BorderStyle=1,Outline=1.2,Alignment=2,MarginV=45,MarginL=25,MarginR=25"
 )
 
 
