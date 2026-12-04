@@ -1,4 +1,4 @@
-"""Headless FFmpeg video composition service for CLI and agent workflows."""
+"""Headless FFmpeg video composition service with optional Exynos VA-API HW encoding."""
 
 from __future__ import annotations
 
@@ -15,9 +15,41 @@ SUBTITLE_STYLE = (
     "OutlineColour=&H00000000,BorderStyle=1,Outline=1.2,Alignment=2,MarginV=45,MarginL=25,MarginR=25"
 )
 
+TVA_SOCKET_PATH = "/var/tva_sock/termux-va.sock"
+TVA_MESA_LIB = "/opt/tva_mesa/usr/lib/aarch64-linux-gnu"
+TVA_MESA_DRI = "/opt/tva_mesa/usr/lib/aarch64-linux-gnu/dri"
+TVA_SHIM_SO = "/opt/tva_mesa/usr/lib/aarch64-linux-gnu/libtva_drm_shim_wayland.so"
+TVA_DRV_SO = "/opt/tva_mesa/usr/lib/aarch64-linux-gnu/dri/termuxva_drv_video.so"
 
-def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+def hw_vaapi_available() -> bool:
+    """Return True if termux-va Exynos VA-API hardware encoder is ready."""
+    if os.environ.get("MPP_DISABLE_HW_ENCODE") == "1":
+        return False
+    return (
+        os.path.exists(TVA_SOCKET_PATH)
+        and os.path.exists("/dev/mali0")
+        and os.path.exists(TVA_SHIM_SO)
+        and os.path.exists(TVA_DRV_SO)
+    )
+
+
+def _hw_vaapi_env() -> dict[str, str]:
+    env = os.environ.copy()
+    existing_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{TVA_MESA_LIB}:{existing_ld}" if existing_ld else TVA_MESA_LIB
+    env["LIBVA_DRIVERS_PATH"] = TVA_MESA_DRI
+    env["LD_PRELOAD"] = TVA_SHIM_SO
+    env["MESA_LOADER_DRIVER_OVERRIDE"] = "llvmpipe"
+    env["LIBVA_DRIVER_NAME"] = "termuxva"
+    env["TERMUX_VA_BRIDGE"] = "1"
+    env["TERMUX_VA_GPU_BACKEND"] = "sw"
+    env["TERMUX_VA_SOCKET"] = TVA_SOCKET_PATH
+    return env
+
+
+def _run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     if res.returncode != 0:
         raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}\n{res.stderr.strip()}")
     return res
@@ -68,53 +100,63 @@ def _normalize_clip_exact(
     fps: int,
     target_duration: float,
 ) -> float:
-    vf = (
+    vf_base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},fps={fps},setsar=1,format=yuv420p"
+        f"crop={width}:{height},fps={fps},setsar=1"
     )
     is_image = src_path.lower().endswith(IMAGE_EXTENSIONS)
     if is_image:
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-loop",
-            "1",
-            "-t",
-            f"{target_duration:.3f}",
-            "-i",
-            src_path,
-            "-an",
-            "-vf",
-            vf,
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
-            dst_path,
-        ]
+        pre_args = ["-loop", "1", "-t", f"{target_duration:.3f}", "-i", src_path]
     else:
         raw_dur = get_media_duration(src_path)
-        input_args = ["-stream_loop", "-1", "-i", src_path] if (0 < raw_dur < target_duration) else ["-i", src_path]
-        cmd = [
+        if 0 < raw_dur < target_duration:
+            pre_args = ["-stream_loop", "-1", "-i", src_path]
+        else:
+            pre_args = ["-i", src_path]
+
+    if hw_vaapi_available():
+        hw_cmd = [
             "ffmpeg",
             "-y",
-            *input_args,
+            "-vaapi_device",
+            "/dev/mali0",
+            *pre_args,
             "-t",
             f"{target_duration:.3f}",
             "-an",
             "-vf",
-            vf,
+            f"{vf_base},format=nv12,hwupload",
             "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-pix_fmt",
-            "yuv420p",
+            "h264_vaapi",
+            "-b:v",
+            "5M",
             dst_path,
         ]
-    _run_cmd(cmd)
+        try:
+            _run_cmd(hw_cmd, env=_hw_vaapi_env())
+            actual = get_media_duration(dst_path)
+            return actual if actual > 0 else target_duration
+        except Exception:
+            pass
+
+    sw_cmd = [
+        "ffmpeg",
+        "-y",
+        *pre_args,
+        "-t",
+        f"{target_duration:.3f}",
+        "-an",
+        "-vf",
+        f"{vf_base},format=yuv420p",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-pix_fmt",
+        "yuv420p",
+        dst_path,
+    ]
+    _run_cmd(sw_cmd)
     actual = get_media_duration(dst_path)
     return actual if actual > 0 else target_duration
 
@@ -171,16 +213,20 @@ def _finalize_mux(
         if fonts_dir and os.path.isdir(fonts_dir):
             sub_filter += f":fontsdir='{_escape_filter_path(fonts_dir)}'"
         sub_filter += f":force_style='{SUBTITLE_STYLE}'"
-        _run_cmd(
-            [
+
+        rendered_hw = False
+        if hw_vaapi_available():
+            hw_cmd = [
                 "ffmpeg",
                 "-y",
+                "-vaapi_device",
+                "/dev/mali0",
                 "-i",
                 concat_video_path,
                 "-i",
                 audio_input,
                 "-vf",
-                sub_filter,
+                f"{sub_filter},format=nv12,hwupload",
                 "-map",
                 "0:v:0",
                 "-map",
@@ -188,11 +234,9 @@ def _finalize_mux(
                 "-t",
                 f"{target_dur:.3f}",
                 "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-pix_fmt",
-                "yuv420p",
+                "h264_vaapi",
+                "-b:v",
+                "5M",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -200,7 +244,43 @@ def _finalize_mux(
                 "-shortest",
                 output_path,
             ]
-        )
+            try:
+                _run_cmd(hw_cmd, env=_hw_vaapi_env())
+                rendered_hw = True
+            except Exception:
+                rendered_hw = False
+
+        if not rendered_hw:
+            _run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    concat_video_path,
+                    "-i",
+                    audio_input,
+                    "-vf",
+                    sub_filter,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-t",
+                    f"{target_dur:.3f}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-shortest",
+                    output_path,
+                ]
+            )
     else:
         _run_cmd(
             [

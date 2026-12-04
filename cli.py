@@ -84,6 +84,8 @@ def run_doctor(as_json: bool) -> int:
     cfg = load_config()
     cli_cfg = ensure_cli_defaults(cfg)
 
+    from services.video.cli_video_service import hw_vaapi_available
+
     checks = {
         "python3": sys.version.split()[0],
         "ffmpeg": bool(shutil.which("ffmpeg")),
@@ -91,6 +93,7 @@ def run_doctor(as_json: bool) -> int:
         "edge_tts": importlib.util.find_spec("edge_tts") is not None,
         "yaml": True,
         "config_exists": os.path.exists(CONFIG_PATH),
+        "hw_vaapi_ready": hw_vaapi_available(),
     }
 
     llm_provider = cli_cfg.get("llm_provider") or cfg.get("llm", {}).get("provider", "agent")
@@ -415,6 +418,7 @@ def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg:
         collect_local_media,
         compose_scenes_video,
         get_media_duration,
+        hw_vaapi_available,
     )
 
     with open(args.scenes_file, "r", encoding="utf-8") as f:
@@ -517,6 +521,7 @@ def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg:
         "scenes_sources": scene_sources,
         "clips_used": len(scene_clips),
         "resource_used": ", ".join(sorted(set(scene_sources))),
+        "encoder_mode": "h264_vaapi (Exynos HW)" if hw_vaapi_available() else "libx264 (CPU)",
         "nextcloud_path": nextcloud_path,
         "nextcloud_synced": nextcloud_synced,
         "telemetry": telemetry,
@@ -537,6 +542,7 @@ def run_generate(args: argparse.Namespace) -> int:
         compose_scenes_video,
         compose_video,
         get_media_duration,
+        hw_vaapi_available,
     )
 
     cfg = load_config()
@@ -674,6 +680,7 @@ def run_generate(args: argparse.Namespace) -> int:
         "fps": fps,
         "clips_used": len(clips),
         "resource_used": resource_used,
+        "encoder_mode": "h264_vaapi (Exynos HW)" if hw_vaapi_available() else "libx264 (CPU)",
         "nextcloud_path": nextcloud_path,
         "nextcloud_synced": nextcloud_synced,
         "telemetry": telemetry,
