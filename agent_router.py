@@ -60,7 +60,7 @@ def _update_opencode_default_model(model: str) -> None:
         f.write("\n")
 
 
-def _run_opencode_prompt(model: str, prompt: str, timeout_sec: int = 40) -> tuple[bool, str]:
+def _run_opencode_prompt(model: str, prompt: str, timeout_sec: int = 45) -> tuple[bool, str]:
     cmd = [OPENCODE_BIN, "run", "-m", model, "--dir", ROOT_DIR, prompt]
     try:
         res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout_sec)
@@ -88,7 +88,7 @@ def _run_hermes_prompt(prompt: str, timeout_sec: int = 60) -> tuple[bool, str]:
     return True, output
 
 
-def _extract_scenes_json(text: str) -> list[dict[str, str]] | None:
+def _extract_package_json(text: str, topic: str) -> dict[str, Any] | None:
     candidates = [text.strip()]
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
     candidates.extend(fenced)
@@ -122,8 +122,79 @@ def _extract_scenes_json(text: str) -> list[dict[str, str]] | None:
                     "fallback_keywords": fb,
                 })
         if len(cleaned) >= 3:
-            return cleaned
+            title = str(obj.get("title") or topic).strip()
+            description = str(obj.get("description") or "").strip()
+            raw_tags = obj.get("hashtags")
+            if isinstance(raw_tags, list):
+                hashtags = [str(x).strip() for x in raw_tags if str(x).strip()]
+            elif isinstance(raw_tags, str):
+                hashtags = [x.strip() for x in raw_tags.split() if x.strip()]
+            else:
+                hashtags = []
+            return {
+                "title": title,
+                "description": description,
+                "hashtags": hashtags,
+                "scenes": cleaned,
+            }
     return None
+
+
+def _write_and_sync_metadata(
+    video_path: str,
+    nextcloud_path: str | None,
+    pkg: dict[str, Any],
+    topic: str,
+) -> tuple[str | None, str | None]:
+    if not video_path:
+        return None, None
+    meta_local = os.path.splitext(video_path)[0] + ".txt"
+    tags_line = " ".join(
+        t if t.startswith("#") else f"#{t}" for t in (pkg.get("hashtags") or [])
+    )
+    lines = [
+        f"Tema: {topic}",
+        f"Título: {pkg.get('title') or topic}",
+        "",
+        "Descripción:",
+        pkg.get("description") or "",
+        "",
+        f"Hashtags: {tags_line}".strip(),
+        "",
+        "Guion por escenas:",
+    ]
+    for i, sc in enumerate(pkg.get("scenes") or [], start=1):
+        lines.append(f"{i}. {sc.get('text', '')}")
+
+    content = "\n".join(lines).strip() + "\n"
+    with open(meta_local, "w", encoding="utf-8") as f:
+        f.write(content)
+
+    nc_meta_path = None
+    if nextcloud_path:
+        nc_meta = os.path.splitext(nextcloud_path)[0] + ".txt"
+        try:
+            shutil.copy2(meta_local, nc_meta)
+            subprocess.run(["chown", "www-data:www-data", nc_meta], check=False)
+            nc_dir = os.path.dirname(nc_meta)
+            folder_name = os.path.basename(os.path.normpath(nc_dir))
+            subprocess.run(
+                [
+                    "su",
+                    "-s",
+                    "/bin/bash",
+                    "www-data",
+                    "-c",
+                    f'php /var/www/nextcloud/occ files:scan --path="/admin/files/{folder_name}"',
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            nc_meta_path = nc_meta
+        except Exception:
+            nc_meta_path = None
+    return meta_local, nc_meta_path
 
 
 def cmd_pick_model(args: argparse.Namespace) -> int:
@@ -161,12 +232,21 @@ def cmd_pick_model(args: argparse.Namespace) -> int:
 
 
 def cmd_produce(args: argparse.Namespace) -> int:
+    context_block = ""
+    if getattr(args, "context", None):
+        context_block = f"\nDatos e investigación verificada a incluir en el guion:\n{args.context.strip()}\n"
+
     prompt = (
         f"Tema del video corto vertical: {args.topic}\n"
-        "Divide el video en 5 a 7 escenas cortas y coherentes. La escena 1 DEBE ser un gancho (hook) directo e intrigante de máximo 10 palabras.\n"
+        f"{context_block}"
+        "Divide el video en 5 a 7 escenas cortas y coherentes. "
+        "La escena 1 DEBE ser un gancho (hook) directo e intrigante de máximo 10 palabras.\n"
         "Responde UNICAMENTE con un objeto JSON válido (sin markdown ni explicaciones) "
         "con exactamente esta estructura:\n"
-        '{"scenes": [{"text": "frase narrada en español natural de 8 a 14 palabras", '
+        '{"title": "título corto y atractivo para Shorts/Reels/TikTok (máx 70 caracteres)", '
+        '"description": "descripción breve de 1-2 frases para publicar el video", '
+        '"hashtags": ["#shorts", "#sabiasque", "#curiosidades", "#salud", "#viral"], '
+        '"scenes": [{"text": "frase narrada en español natural de 8 a 14 palabras", '
         '"keywords": "2 o 3 palabras clave visuales en ingles muy concretas (nunca uses palabras ambiguas solas como mate)", '
         '"keywords_es": "2 o 3 palabras clave visuales en español para buscar video", '
         '"fallback_keywords": "sinonimo visual seguro en ingles de 2 o 3 palabras (ej. herbal tea cup, green tea pouring)"}]}\n'
@@ -175,34 +255,35 @@ def cmd_produce(args: argparse.Namespace) -> int:
 
     models = discover_free_opencode_models()
     tried: list[dict[str, Any]] = []
-    scenes: list[dict[str, str]] | None = None
+    pkg: dict[str, Any] | None = None
     agent_used: str | None = None
     model_used: str | None = None
 
     for model in models:
-        ok, out = _run_opencode_prompt(model, prompt, timeout_sec=40)
-        parsed = _extract_scenes_json(out) if ok else None
+        ok, out = _run_opencode_prompt(model, prompt, timeout_sec=45)
+        parsed = _extract_package_json(out, args.topic) if ok else None
         tried.append({"agent": "opencode", "model": model, "ok": bool(parsed), "detail": out[:120]})
         if parsed:
-            scenes = parsed
+            pkg = parsed
             agent_used = "opencode"
             model_used = model
             break
 
-    if not scenes:
+    if not pkg:
         ok, out = _run_hermes_prompt(prompt, timeout_sec=60)
-        parsed = _extract_scenes_json(out) if ok else None
+        parsed = _extract_package_json(out, args.topic) if ok else None
         tried.append({"agent": "hermes", "model": "hermes-default-with-fallback", "ok": bool(parsed), "detail": out[:120]})
         if parsed:
-            scenes = parsed
+            pkg = parsed
             agent_used = "hermes"
             model_used = "hermes-default-with-fallback"
 
-    if not scenes:
+    if not pkg:
         payload = {"ok": False, "error": "Ni OpenCode ni Hermes pudieron generar escenas JSON válidas.", "tried": tried}
         print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else payload["error"])
         return 1
 
+    scenes = pkg["scenes"]
     tmp_file = tempfile.NamedTemporaryFile("w", suffix=".json", prefix="mpp_scenes_", delete=False, encoding="utf-8")
     try:
         json.dump({"scenes": scenes}, tmp_file, ensure_ascii=False, indent=2)
@@ -250,8 +331,20 @@ def cmd_produce(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else payload["error"])
         return 1
 
+    meta_local, meta_nc = _write_and_sync_metadata(
+        gen_json.get("video_path", ""),
+        gen_json.get("nextcloud_path"),
+        pkg,
+        args.topic,
+    )
+
     gen_json["agent_used"] = agent_used
     gen_json["model_used"] = model_used
+    gen_json["title"] = pkg["title"]
+    gen_json["description"] = pkg["description"]
+    gen_json["hashtags"] = pkg["hashtags"]
+    gen_json["metadata_path"] = meta_local
+    gen_json["nextcloud_metadata_path"] = meta_nc
     gen_json["scenes"] = scenes
     gen_json["models_tried"] = len(tried)
 
@@ -259,8 +352,8 @@ def cmd_produce(args: argparse.Namespace) -> int:
         print(json.dumps(gen_json, ensure_ascii=False, indent=2))
     else:
         print(f"Video listo ({agent_used}/{model_used}): {gen_json.get('video_path')}")
-        if gen_json.get("nextcloud_path"):
-            print(f"Nextcloud: {gen_json.get('nextcloud_path')} (synced={gen_json.get('nextcloud_synced')})")
+        if meta_nc:
+            print(f"Metadata Nextcloud: {meta_nc}")
     return 0 if gen_json.get("ok") else 1
 
 
@@ -272,8 +365,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pick.add_argument("--update-opencode", action="store_true", help="Actualiza opencode.jsonc con el modelo sano.")
     p_pick.add_argument("--json", action="store_true")
 
-    p_prod = sub.add_parser("produce", help="Genera escenas con failover automático y renderiza el video.")
+    p_prod = sub.add_parser("produce", help="Genera escenas + metadatos con failover automático y renderiza el video.")
     p_prod.add_argument("--topic", required=True, help="Tema del video.")
+    p_prod.add_argument("--context", help="Datos reales o investigación web previa para enriquecer el guion.")
     p_prod.add_argument("--voice")
     p_prod.add_argument("--resource-provider", choices=["local", "pexels", "pixabay", "wikimedia"])
     p_prod.add_argument("--output")

@@ -1,22 +1,27 @@
 ---
 name: moneyprinterplus-cli
-description: Produce videos MP4 verticales/horizontales escena por escena con OpenCode + Hermes Agent, Edge TTS gratuito, Pixabay/Wikimedia y sincronización automática a Nextcloud.
+description: Genera Shorts/Reels estilo CapCut con investigación previa opcional (--context), título/descripción/hashtags en Nextcloud (.txt) y codificación por hardware Exynos (h264_vaapi).
 ---
 
-# Skill: MoneyPrinterPlus CLI (Hermes + OpenCode)
+# Skill: MoneyPrinterPlus CLI (Modo Directo)
 
-## Regla obligatoria de producción
-Cuando el usuario pida un video sobre cualquier tema:
-1. **SIEMPRE** ejecuta el router automático para que **OpenCode** redacte 5–7 escenas con keywords visuales concretas y descargue clips reales en carpeta temporal aislada:
+## Cuándo usar cada herramienta
+- **Shorts/Reels con clips reales (estilo CapCut):** usa esta skill (`moneyprinterplus-cli`).
+- **Historias o explicaciones animadas con personajes:** delega a OpenCode usando la skill `stickman` (`/root/projects/stickman-studio`, ya acelerado con `h264_vaapi`).
+
+## Reglas estrictas (OBLIGATORIAS)
+1. **Investigación previa opcional (máximo 1 búsqueda web):** si el tema requiere datos actuales o cifras reales, haz 1 `web_search` rápido (máx 3–5 datos concretos) y pásalos en `--context`.
+2. **Ejecuta ÚNICAMENTE este comando para producir:**
    ```bash
-   /root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/agent_router.py produce --topic "<TEMA>" --json
+   /root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/agent_router.py produce --topic "<TEMA>" --context "<DATOS_OPCIONALES>" --json
    ```
-2. **NUNCA** uses `--local-videos ./resource` salvo que el usuario pida explícitamente usar clips locales suyos.
-3. Entrega al usuario:
-   - `video_path` y `nextcloud_path` (`Videos_AI`, `nextcloud_synced`)
-   - `agent_used` y `model_used`
-   - `scenes_count`, `resource_used` y el bloque `telemetry` (temperaturas).
+   *(Omite `--context` si no hiciste búsqueda web. Si el usuario pide un nombre específico, añade `--output /root/projects/MoneyPrinterPlus/final/<nombre>.mp4`.)*
+3. **NO hagas verificaciones extra ni post-procesado:**
+   - **PROHIBIDO** usar `vision_analyze`, extraer frames con `ffmpeg`, correr `tesseract`, `silencedetect`, `volumedetect` o re-encodear el video.
+   - **PROHIBIDO** modificar `cli.py`, `agent_router.py`, subtítulos o llamar a `skill_manage` sobre esta skill.
+   - **PROHIBIDO** usar `--local-videos ./resource` salvo petición explícita del usuario.
+4. **Al recibir `"ok": true`:** responde de inmediato al usuario con `video_path`, `nextcloud_path`, `nextcloud_metadata_path` (el `.txt` con título, descripción y hashtags), `encoder_mode`, `model_used`, `scenes_count` y `telemetry`, y **termina tu turno**.
 
-## Diagnóstico y telemetría
-- Estado del entorno: `/root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/cli.py doctor --json`
-- Temperaturas actuales: `/root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/cli.py telemetry --json`
+## Comandos auxiliares (solo si el usuario los pide)
+- Diagnóstico: `/root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/cli.py doctor --json`
+- Temperaturas: `/root/projects/MoneyPrinterPlus/venv/bin/python /root/projects/MoneyPrinterPlus/cli.py telemetry --json`
