@@ -102,7 +102,7 @@ def _normalize_clip_exact(
 ) -> float:
     vf_base = (
         f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-        f"crop={width}:{height},fps={fps},setsar=1"
+        f"crop={width}:{height},fps={fps},setsar=1,eq=contrast=1.03:saturation=1.06"
     )
     is_image = src_path.lower().endswith(IMAGE_EXTENSIONS)
     if is_image:
@@ -174,45 +174,82 @@ def _finalize_mux(
 ) -> str:
     mixed_audio_path = os.path.join(tmpdir, "mixed_audio.m4a")
     if bg_music and os.path.exists(bg_music):
-        _run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                audio_path,
-                "-stream_loop",
-                "-1",
-                "-i",
-                bg_music,
-                "-filter_complex",
-                (
-                    f"[0:a]volume=1.0[voice];"
-                    f"[1:a]volume={bg_volume:.3f}[bgm];"
-                    f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
-                ),
-                "-map",
-                "[aout]",
-                "-t",
-                f"{target_dur:.3f}",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                mixed_audio_path,
-            ]
+        fade_start = max(0.2, target_dur - 0.45)
+        duck_filter = (
+            f"[0:a]volume=1.0,asplit=2[voice][sc];"
+            f"[1:a]volume={bg_volume:.3f}[bgm];"
+            f"[bgm][sc]sidechaincompress=threshold=0.03:ratio=4:attack=20:release=250[ducked];"
+            f"[voice][ducked]amix=inputs=2:duration=first:dropout_transition=2,"
+            f"afade=t=out:st={fade_start:.3f}:d=0.4[aout]"
         )
+        try:
+            _run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    audio_path,
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    bg_music,
+                    "-filter_complex",
+                    duck_filter,
+                    "-map",
+                    "[aout]",
+                    "-t",
+                    f"{target_dur:.3f}",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    mixed_audio_path,
+                ]
+            )
+        except Exception:
+            _run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    audio_path,
+                    "-stream_loop",
+                    "-1",
+                    "-i",
+                    bg_music,
+                    "-filter_complex",
+                    (
+                        f"[0:a]volume=1.0[voice];"
+                        f"[1:a]volume={bg_volume:.3f}[bgm];"
+                        f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2[aout]"
+                    ),
+                    "-map",
+                    "[aout]",
+                    "-t",
+                    f"{target_dur:.3f}",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    mixed_audio_path,
+                ]
+            )
         audio_input = mixed_audio_path
     else:
         audio_input = audio_path
 
     has_subs = bool(subtitle_path and os.path.exists(subtitle_path) and os.path.getsize(subtitle_path) > 0)
     if has_subs:
-        local_srt = os.path.join(tmpdir, "subs.srt")
-        shutil.copyfile(subtitle_path, local_srt)
-        sub_filter = f"subtitles='{_escape_filter_path(local_srt)}'"
-        if fonts_dir and os.path.isdir(fonts_dir):
-            sub_filter += f":fontsdir='{_escape_filter_path(fonts_dir)}'"
-        sub_filter += f":force_style='{SUBTITLE_STYLE}'"
+        is_ass = subtitle_path.lower().endswith(".ass")
+        local_sub = os.path.join(tmpdir, "subs.ass" if is_ass else "subs.srt")
+        shutil.copyfile(subtitle_path, local_sub)
+        if is_ass:
+            sub_filter = f"ass='{_escape_filter_path(local_sub)}'"
+        else:
+            sub_filter = f"subtitles='{_escape_filter_path(local_sub)}'"
+            if fonts_dir and os.path.isdir(fonts_dir):
+                sub_filter += f":fontsdir='{_escape_filter_path(fonts_dir)}'"
+            sub_filter += f":force_style='{SUBTITLE_STYLE}'"
 
         rendered_hw = False
         if hw_vaapi_available():

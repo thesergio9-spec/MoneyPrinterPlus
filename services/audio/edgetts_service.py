@@ -1,4 +1,4 @@
-"""Free Edge TTS service with short Reels-style SRT subtitles and scene synthesis."""
+"""Free Edge TTS service with CapCut-style word-synced ASS subtitles and scene synthesis."""
 
 from __future__ import annotations
 
@@ -8,6 +8,21 @@ import subprocess
 from typing import Any
 
 import edge_tts
+
+ASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: CapCut,Lato Black,76,&H00FFFFFF,&H0000D7FF,&H00000000,&H80000000,-1,0,0,0,100,100,1,0,1,6,2,2,60,60,360,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
 
 
 def _probe_audio_duration(audio_path: str) -> float:
@@ -29,70 +44,93 @@ def _probe_audio_duration(audio_path: str) -> float:
         return 5.0
 
 
-def _format_srt_timestamp(seconds: float) -> str:
-    """Format seconds as SRT timestamp HH:MM:SS,mmm."""
-    total_ms = max(0, int(round(seconds * 1000)))
-    hours, rem = divmod(total_ms, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    secs, ms = divmod(rem, 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+def _format_ass_timestamp(seconds: float) -> str:
+    """Format seconds as ASS timestamp H:MM:SS.cs."""
+    total_cs = max(0, int(round(seconds * 100)))
+    hours, rem = divmod(total_cs, 360_000)
+    minutes, rem = divmod(rem, 6_000)
+    secs, cs = divmod(rem, 100)
+    return f"{hours}:{minutes:02d}:{secs:02d}.{cs:02d}"
 
 
-def _build_short_srt_cues(
-    text: str,
-    start_offset: float,
-    duration_sec: float,
-    max_words: int = 4,
-) -> list[tuple[float, float, str]]:
-    """Split text into short 3-5 word cues proportionally timed over duration_sec."""
+def _fallback_word_timings(text: str, duration_sec: float) -> list[tuple[str, float, float]]:
     words = text.strip().split()
     if not words:
         return []
-
-    chunks: list[str] = []
-    i = 0
-    while i < len(words):
-        remaining = len(words) - i
-        if remaining <= max_words + 1 and remaining >= 3:
-            chunks.append(" ".join(words[i:]))
-            break
-        chunks.append(" ".join(words[i : i + max_words]))
-        i += max_words
-
-    weights = [max(1, len(c)) for c in chunks]
-    total_weight = sum(weights)
-    cues: list[tuple[float, float, str]] = []
-    cursor = start_offset
-    for idx, (chunk, w) in enumerate(zip(chunks, weights)):
-        seg_dur = duration_sec * (w / total_weight)
-        end = start_offset + duration_sec if idx == len(chunks) - 1 else cursor + seg_dur
-        cues.append((cursor, end, chunk))
+    weights = [max(1, len(w)) for w in words]
+    total_w = sum(weights)
+    timings: list[tuple[str, float, float]] = []
+    cursor = 0.0
+    for idx, (w, wt) in enumerate(zip(words, weights)):
+        dur = duration_sec * (wt / total_w)
+        end = duration_sec if idx == len(words) - 1 else cursor + dur
+        timings.append((w, cursor, end))
         cursor = end
-    return cues
+    return timings
 
 
-def _cues_to_srt(cues: list[tuple[float, float, str]]) -> str:
-    lines: list[str] = []
-    for idx, (start, end, text) in enumerate(cues, start=1):
-        lines.append(f"{idx}\n{_format_srt_timestamp(start)} --> {_format_srt_timestamp(end)}\n{text}\n")
-    return "\n".join(lines)
+def _build_capcut_ass_events(
+    word_timings: list[tuple[str, float, float]],
+    offset_sec: float,
+    words_per_group: int = 3,
+) -> list[str]:
+    """Build CapCut-style 3-word ASS Dialogue lines highlighting the active word."""
+    if not word_timings:
+        return []
+
+    events: list[str] = []
+    for g_start in range(0, len(word_timings), words_per_group):
+        group = word_timings[g_start : g_start + words_per_group]
+        for active_idx, (_, w_start, w_end) in enumerate(group):
+            t0 = offset_sec + w_start
+            if active_idx + 1 < len(group):
+                t1 = offset_sec + group[active_idx + 1][1]
+            else:
+                t1 = offset_sec + w_end
+            if t1 <= t0:
+                t1 = t0 + 0.12
+
+            parts: list[str] = []
+            for j, (word_txt, _, _) in enumerate(group):
+                clean = word_txt.replace("{", "").replace("}", "")
+                if j == active_idx:
+                    parts.append(r"{\c&H0000D7FF&\fscx108\fscy108}" + clean + r"{\fscx100\fscy100\c&H00FFFFFF&}")
+                else:
+                    parts.append(r"{\c&H00FFFFFF&}" + clean)
+            line_text = " ".join(parts)
+            events.append(
+                f"Dialogue: 0,{_format_ass_timestamp(t0)},{_format_ass_timestamp(t1)},CapCut,,0,0,0,,{line_text}"
+            )
+    return events
 
 
 class EdgeTTSAudioService:
-    """Synthesize speech and short SRT subtitles via Microsoft Edge TTS."""
+    """Synthesize speech and CapCut-style ASS subtitles via Microsoft Edge TTS."""
 
-    def __init__(self, voice: str = "es-MX-JorgeNeural", rate: str = "+0%") -> None:
+    def __init__(self, voice: str = "es-MX-JorgeNeural", rate: str = "+8%") -> None:
         self.voice = voice or "es-MX-JorgeNeural"
-        self.rate = rate or "+0%"
+        self.rate = rate or "+8%"
 
-    async def _synthesize_audio_async(self, text: str, audio_path: str) -> str:
-        communicate = edge_tts.Communicate(text, self.voice, rate=self.rate)
+    async def _synthesize_audio_async(
+        self,
+        text: str,
+        audio_path: str,
+    ) -> list[tuple[str, float, float]]:
+        communicate = edge_tts.Communicate(text, self.voice, rate=self.rate, boundary="WordBoundary")
         os.makedirs(os.path.dirname(os.path.abspath(audio_path)), exist_ok=True)
+        word_timings: list[tuple[str, float, float]] = []
         with open(audio_path, "wb") as audio_file:
             async for chunk in communicate.stream():
-                if chunk.get("type") == "audio":
+                ctype = chunk.get("type")
+                if ctype == "audio":
                     audio_file.write(chunk["data"])
-        return audio_path
+                elif ctype == "WordBoundary":
+                    word = str(chunk.get("text") or "").strip()
+                    off = float(chunk.get("offset") or 0) / 10_000_000.0
+                    dur = float(chunk.get("duration") or 0) / 10_000_000.0
+                    if word:
+                        word_timings.append((word, off, off + max(0.08, dur)))
+        return word_timings
 
     def synthesize(
         self,
@@ -100,14 +138,16 @@ class EdgeTTSAudioService:
         audio_path: str,
         subtitle_path: str | None = None,
     ) -> tuple[str, str | None]:
-        """Generate MP3 audio and short 3-5 word SRT subtitle file synchronously."""
-        asyncio.run(self._synthesize_audio_async(text, audio_path))
+        """Generate MP3 audio and CapCut-style ASS subtitle file synchronously."""
+        word_timings = asyncio.run(self._synthesize_audio_async(text, audio_path))
         if subtitle_path:
             os.makedirs(os.path.dirname(os.path.abspath(subtitle_path)), exist_ok=True)
-            duration = _probe_audio_duration(audio_path)
-            cues = _build_short_srt_cues(text, 0.0, duration, max_words=4)
-            with open(subtitle_path, "w", encoding="utf-8") as srt_file:
-                srt_file.write(_cues_to_srt(cues))
+            if not word_timings:
+                duration = _probe_audio_duration(audio_path)
+                word_timings = _fallback_word_timings(text, duration)
+            events = _build_capcut_ass_events(word_timings, 0.0, words_per_group=3)
+            with open(subtitle_path, "w", encoding="utf-8") as ass_file:
+                ass_file.write(ASS_HEADER + "\n".join(events) + "\n")
         return audio_path, subtitle_path
 
     def synthesize_scenes(
@@ -116,11 +156,11 @@ class EdgeTTSAudioService:
         work_dir: str,
         prefix: str,
     ) -> tuple[str, str, list[dict[str, Any]]]:
-        """Synthesize each scene, concatenate audio, and build synced short SRT."""
+        """Synthesize each scene, concatenate audio, and build word-synced ASS."""
         os.makedirs(work_dir, exist_ok=True)
         scene_audios: list[str] = []
         scene_timings: list[dict[str, Any]] = []
-        all_cues: list[tuple[float, float, str]] = []
+        all_events: list[str] = []
         offset = 0.0
 
         for idx, scene in enumerate(scenes):
@@ -131,10 +171,12 @@ class EdgeTTSAudioService:
             if not text:
                 continue
             part_audio = os.path.abspath(os.path.join(work_dir, f"{prefix}_scene_{idx:02d}.mp3"))
-            asyncio.run(self._synthesize_audio_async(text, part_audio))
+            word_timings = asyncio.run(self._synthesize_audio_async(text, part_audio))
             dur = _probe_audio_duration(part_audio)
+            if not word_timings:
+                word_timings = _fallback_word_timings(text, dur)
+            all_events.extend(_build_capcut_ass_events(word_timings, offset, words_per_group=3))
             scene_audios.append(part_audio)
-            all_cues.extend(_build_short_srt_cues(text, offset, dur, max_words=4))
             scene_timings.append(
                 {
                     "index": len(scene_timings),
@@ -174,9 +216,9 @@ class EdgeTTSAudioService:
         if res.returncode != 0:
             raise RuntimeError(f"Error concatenando audios de escenas: {res.stderr.strip()}")
 
-        subs_full_path = os.path.abspath(os.path.join(work_dir, f"{prefix}_subs_full.srt"))
+        subs_full_path = os.path.abspath(os.path.join(work_dir, f"{prefix}_subs_full.ass"))
         with open(subs_full_path, "w", encoding="utf-8") as f:
-            f.write(_cues_to_srt(all_cues))
+            f.write(ASS_HEADER + "\n".join(all_events) + "\n")
 
         return audio_full_path, subs_full_path, scene_timings
 

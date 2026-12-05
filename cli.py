@@ -77,6 +77,9 @@ def ensure_cli_defaults(cfg: dict[str, Any]) -> dict[str, Any]:
     cli_cfg.setdefault("subtitles", True)
     cli_cfg.setdefault("nextcloud_dir", "")
     cli_cfg.setdefault("nextcloud_user", "admin")
+    default_bgm = os.path.join(ROOT_DIR, "bgmusic", "1.mp3")
+    cli_cfg.setdefault("bg_music", default_bgm if os.path.exists(default_bgm) else "")
+    cli_cfg.setdefault("bg_volume", 0.12)
     return cli_cfg
 
 
@@ -492,6 +495,8 @@ def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg:
             scene_clips.append((clip_path, dur))
             scene_sources.append(source_tag)
 
+        bgm = None if getattr(args, "no_bg_music", False) else (args.bg_music or cli_cfg.get("bg_music") or None)
+        bgv = args.bg_volume if args.bg_volume is not None else float(cli_cfg.get("bg_volume", 0.12))
         final_video = compose_scenes_video(
             scene_clips=scene_clips,
             audio_path=audio_path,
@@ -499,8 +504,8 @@ def _run_generate_scenes(args: argparse.Namespace, cfg: dict[str, Any], cli_cfg:
             subtitle_path=subtitle_path,
             size=size,
             fps=fps,
-            bg_music=args.bg_music,
-            bg_volume=args.bg_volume,
+            bg_music=bgm,
+            bg_volume=bgv,
             fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
         )
 
@@ -582,7 +587,7 @@ def run_generate(args: argparse.Namespace) -> int:
     os.makedirs(FINAL_DIR, exist_ok=True)
 
     audio_path = os.path.join(WORK_DIR, f"cli_audio_{stamp}.mp3")
-    subtitle_path = os.path.join(WORK_DIR, f"cli_subs_{stamp}.srt") if use_subtitles else None
+    subtitle_path = os.path.join(WORK_DIR, f"cli_subs_{stamp}.ass") if use_subtitles else None
     output_path = os.path.abspath(args.output or os.path.join(FINAL_DIR, f"video_{stamp}.mp4"))
 
     tts = EdgeTTSAudioService(voice=voice, rate=rate)
@@ -623,6 +628,8 @@ def run_generate(args: argparse.Namespace) -> int:
             "No hay clips disponibles ni en el proveedor configurado ni en el respaldo de Wikimedia Commons."
         )
 
+    bgm = None if getattr(args, "no_bg_music", False) else (args.bg_music or cli_cfg.get("bg_music") or None)
+    bgv = args.bg_volume if args.bg_volume is not None else float(cli_cfg.get("bg_volume", 0.12))
     final_video = compose_video(
         video_paths=clips,
         audio_path=audio_path,
@@ -630,8 +637,8 @@ def run_generate(args: argparse.Namespace) -> int:
         subtitle_path=subtitle_path,
         size=size,
         fps=fps,
-        bg_music=args.bg_music,
-        bg_volume=args.bg_volume,
+        bg_music=bgm,
+        bg_volume=bgv,
         fonts_dir=FONTS_DIR if os.path.isdir(FONTS_DIR) else None,
     )
     final_duration = get_media_duration(final_video)
@@ -750,7 +757,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_gen.add_argument("--subtitles", dest="subtitles", action="store_true", default=None)
     p_gen.add_argument("--no-subtitles", dest="subtitles", action="store_false")
     p_gen.add_argument("--bg-music", help="Ruta a audio de música de fondo opcional.")
-    p_gen.add_argument("--bg-volume", type=float, default=0.15, help="Volumen relativo de música de fondo.")
+    p_gen.add_argument("--no-bg-music", action="store_true", help="Desactiva música de fondo.")
+    p_gen.add_argument("--bg-volume", type=float, default=None, help="Volumen relativo de música de fondo.")
     p_gen.add_argument("--output", help="Ruta de salida del MP4 final.")
     p_gen.add_argument("--json", action="store_true")
 

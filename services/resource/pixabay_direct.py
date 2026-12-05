@@ -54,10 +54,22 @@ class PixabayDirectService:
         for tok in q_tokens:
             if tok in tag_tokens or tok in tags_text:
                 score += 1
+        if score > 0:
+            vids = hit.get("videos") or {}
+            for qname in ("medium", "small", "large", "tiny"):
+                v = vids.get(qname) or {}
+                if int(v.get("height") or 0) > int(v.get("width") or 0):
+                    score += 5
+                    break
         return score
 
     @staticmethod
     def _pick_variant(videos_dict: dict[str, Any]) -> str | None:
+        for quality in ("medium", "small", "large", "tiny"):
+            entry = videos_dict.get(quality) or {}
+            url = entry.get("url")
+            if url and int(entry.get("height") or 0) > int(entry.get("width") or 0):
+                return url
         for quality in ("medium", "small", "large", "tiny"):
             entry = videos_dict.get(quality) or {}
             url = entry.get("url")

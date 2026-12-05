@@ -163,7 +163,7 @@ def cmd_pick_model(args: argparse.Namespace) -> int:
 def cmd_produce(args: argparse.Namespace) -> int:
     prompt = (
         f"Tema del video corto vertical: {args.topic}\n"
-        "Divide el video en 5 a 7 escenas cortas y coherentes.\n"
+        "Divide el video en 5 a 7 escenas cortas y coherentes. La escena 1 DEBE ser un gancho (hook) directo e intrigante de máximo 10 palabras.\n"
         "Responde UNICAMENTE con un objeto JSON válido (sin markdown ni explicaciones) "
         "con exactamente esta estructura:\n"
         '{"scenes": [{"text": "frase narrada en español natural de 8 a 14 palabras", '
